@@ -24,7 +24,7 @@ const mode = ref('single')  // 'single' | 'batch'
 
 // -------------------- 单商品状态（切页不丢的字段挂 prStore，其余局部）--------------------
 const st = reactive({
-  white: [], refs: [], running: false, chaining: false,
+  white: [], refs: [], detail: [], sku: [], running: false, chaining: false,
 })
 // 本页 context(经 ctxStore 归属登记,别页 load 顶不掉本页预览)
 const pageCtx = computed(() => ctxStore.currentFor('product-replace'))
@@ -75,7 +75,7 @@ onMounted(async () => {
   // 批量：从 store 恢复元数据（base64 已丢，pending 行白底/参考需重新解析）
   if (prStore.batchItems.length) {
     batch.items = prStore.batchItems.map((item) => ({
-      ...item, white: [], refs: [],
+      ...item, white: [], refs: [], detail: [], sku: [],
       // 抽卡还没起跑的行,图片 base64 随刷新丢了 → 必须重新解析才能跑
       needReparse: item.status === 'pending',
     }))
@@ -102,32 +102,38 @@ function pickFolder() {
   inp.click()
 }
 
-// 单商品选层校验+白底/参考归类(复用白底/参考关键字判定逻辑)
+// 单商品选层校验+白底/参考归类(复用白底/参考关键字判定逻辑)。详情/sku 子目录可选:
+// 有则直传复用(跳过 AI 详情图/SKU图生成),无则维持现状全 AI 生成。
 async function processSingleFiles(files) {
   const imgs = files.filter((f) => f.type && f.type.startsWith('image/'))
   if (!imgs.length) { prStore.msg = '该文件夹没有图片'; prStore.msgType = 'err'; return }
-  const white = [], refs = []
+  const white = [], refs = [], detail = [], sku = []
   const productPaths = new Set()
   for (const f of imgs) {
     const parts = (f.webkitRelativePath || f.name).split('/')
     const dir = (parts.length >= 2 ? parts[parts.length - 2] : '').toLowerCase()
     const isWhite = dir.includes('白底') || dir.includes('white')
     const isRef = dir.includes('参考') || dir.includes('ref')
-    if (!isWhite && !isRef) continue
+    const isDetail = dir.includes('详情') || dir.includes('detail')
+    const isSku = dir.includes('sku') || dir.includes('款式') || dir.includes('颜色')
+    if (!isWhite && !isRef && !isDetail && !isSku) continue
     const b64 = await fileToB64(f)
     const ext = f.name.toLowerCase().endsWith('.png') ? 'png' : 'jpg'
     const rec = { name: parts[parts.length - 1], b64, ext }
-    if (isWhite) white.push(rec); else refs.push(rec)
+    if (isWhite) white.push(rec)
+    else if (isRef) refs.push(rec)
+    else if (isDetail) detail.push(rec)
+    else sku.push(rec)
     productPaths.add(parts.slice(0, parts.length - 2).join('/'))
   }
   if (productPaths.size > 1) {
-    st.white = []; st.refs = []
+    st.white = []; st.refs = []; st.detail = []; st.sku = []
     prStore.msg = `❌ 选到的文件夹里有 ${productPaths.size} 个不同商品(检测到多组「白底/参考」子目录),会把不同商品的图混在一起。请选到单个商品的文件夹（如「花洒喷头-GF-112-银色花洒」），不要选店铺层或更外层。`
     prStore.msgType = 'err'; return
   }
   const productPath = [...productPaths][0] || (imgs[0].webkitRelativePath || '').split('/')[0] || ''
   prStore.folderName = productPath.split('/').pop() || ''
-  st.white = white; st.refs = refs
+  st.white = white; st.refs = refs; st.detail = detail; st.sku = sku
   if (!white.length || !refs.length) {
     prStore.msg = `❌ 结构不完整（白底${white.length}·参考${refs.length}）。商品文件夹内需含名字带「白底」的子目录(放1张或多张产品白底图) + 名字带「参考」的子目录(放N张构图参考图)。`
     prStore.msgType = 'err'; return
@@ -136,7 +142,8 @@ async function processSingleFiles(files) {
   if (!prStore.folderName.includes('-')) warns.push(`文件夹名「${prStore.folderName}」没按「品类-主件名」命名（缺"-"），品类/SKU反推会不准。`)
   if (!prStore.count) prStore.count = 100
   const perWhiteApprox = Math.floor(prStore.count / white.length)
-  prStore.msg = `✓ 已读「${prStore.folderName}」（白底${white.length}张 × 参考${refs.length}张）。${warns.join(' ')}`
+  const extra = (detail.length ? `·详情图${detail.length}张(直传不AI生成)` : '') + (sku.length ? `·SKU图${sku.length}张(直传不AI生成)` : '')
+  prStore.msg = `✓ 已读「${prStore.folderName}」（白底${white.length}张 × 参考${refs.length}张${extra}）。${warns.join(' ')}`
     + (white.length > 1 ? `${white.length} 张白底各自出图，约每张白底分到 ${perWhiteApprox} 张。` : '')
     + `点「开始抽卡」凑${prStore.count}张。`
   prStore.msgType = warns.length ? 'err' : 'ok'
@@ -150,7 +157,7 @@ function pickBatchFolder() {
   inp.click()
 }
 
-// 解析两级结构: 根/店铺名/商品名/白底图|参考图/文件
+// 解析两级结构: 根/店铺名/商品名/白底图|参考图/文件。详情/sku 子目录可选,同单商品模式语义。
 async function parseBatchFiles(files) {
   const imgs = files.filter((f) => f.type && f.type.startsWith('image/'))
   if (!imgs.length) { ElMessage.error('选中的文件夹里没有图片'); return }
@@ -164,14 +171,19 @@ async function parseBatchFiles(files) {
     const subDir = parts[3].toLowerCase()
     const isWhite = subDir.includes('白底') || subDir.includes('white')
     const isRef = subDir.includes('参考') || subDir.includes('ref')
-    if (!isWhite && !isRef) continue
+    const isDetail = subDir.includes('详情') || subDir.includes('detail')
+    const isSku = subDir.includes('sku') || subDir.includes('款式') || subDir.includes('颜色')
+    if (!isWhite && !isRef && !isDetail && !isSku) continue
     const key = shopName + '///' + productName
-    if (!map.has(key)) map.set(key, { shopName, productName, white: [], refs: [] })
+    if (!map.has(key)) map.set(key, { shopName, productName, white: [], refs: [], detail: [], sku: [] })
     const g = map.get(key)
     const b64 = await fileToB64(f)
     const ext = f.name.toLowerCase().endsWith('.png') ? 'png' : 'jpg'
     const rec = { name: parts[parts.length - 1], b64, ext }
-    if (isWhite) g.white.push(rec); else g.refs.push(rec)
+    if (isWhite) g.white.push(rec)
+    else if (isRef) g.refs.push(rec)
+    else if (isDetail) g.detail.push(rec)
+    else g.sku.push(rec)
   }
   if (!map.size) {
     ElMessage.error('未检测到「店铺/商品/白底图|参考图」两级结构。请确认文件夹层级：根目录下第1层=店铺名，第2层=商品名，第3层=白底图/参考图子目录。')
@@ -187,7 +199,7 @@ async function parseBatchFiles(files) {
     else if (!matched[0].loggedIn) { status = 'warn'; warnReason = `店铺「${g.shopName}」未登录——请先在店铺管理页登录后重新解析` }
     else { profile = matched[0].profile }
     if (!g.white.length || !g.refs.length) { status = 'warn'; warnReason = `结构不完整（白底${g.white.length}·参考${g.refs.length}）——请检查文件夹内是否有「白底图」「参考图」子目录` }
-    items.push({ shopName: g.shopName, productName: g.productName, white: g.white, refs: g.refs,
+    items.push({ shopName: g.shopName, productName: g.productName, white: g.white, refs: g.refs, detail: g.detail, sku: g.sku,
                  status, profile, warnReason, contextId: '', cloudTaskId: '',
                  pct: 0, phase: '', gachaDone: false, picked: [], gachaImages: [], chainLog: '',
                  needReparse: false })
@@ -235,7 +247,7 @@ async function runBatchItem(idx) {
   item.status = 'running-gacha'; item.pct = 0; item.phase = '启动中…'; item.chainLog = ''
   try {
     const started = await api.post('/api/product-replace/start', {
-      folderName: item.productName, white: item.white, refs: item.refs, count: prStore.count || 100,
+      folderName: item.productName, white: item.white, refs: item.refs, detail: item.detail, count: prStore.count || 100,
     })
     if (started.error) throw new Error(started.error)
     const info = await pollBatchStart(idx, started.replaceId)
@@ -322,7 +334,8 @@ async function confirmBatchAndList() {
   const idx = batch.curIdx
   const log = (msg) => { item.chainLog = msg }
   try {
-    await doChain({ contextId: item.contextId, pickedKeys: item.picked, storeProfile: item.profile, folderName: item.productName, recognized: item.recognized, log })
+    await doChain({ contextId: item.contextId, pickedKeys: item.picked, storeProfile: item.profile, folderName: item.productName, recognized: item.recognized, log,
+      skuRefs: item.sku, hadDetailRefs: (item.detail?.length || 0) > 0 })
     item.status = 'done'; item.chainLog = (item.chainLog || '') + '\n✓ 全自动完成。'
   } catch (e) {
     item.status = 'failed'; item.chainLog = (item.chainLog || '') + '\n✗ 失败：' + e.message
@@ -349,7 +362,7 @@ async function startGacha() {
   prStore.pct = 0; prStore.phase = '启动中…'; prStore.msg = ''; prStore.msgType = ''
   try {
     const started = await api.post('/api/product-replace/start', {
-      folderName: prStore.folderName, white: st.white, refs: st.refs, count: prStore.count,
+      folderName: prStore.folderName, white: st.white, refs: st.refs, detail: st.detail, count: prStore.count,
     })
     if (started.error) throw new Error(started.error)
     if (!started.replaceId) throw new Error('未返回 replaceId')
@@ -434,7 +447,8 @@ async function confirmAndList() {
   st.chaining = true; prStore.chainLog = ''
   const log = (msg) => { prStore.chainLog = msg }
   try {
-    await doChain({ contextId: prStore.contextId, pickedKeys: prStore.picked, storeProfile: storesStore.targetProfile || '', folderName: prStore.folderName, recognized: { category: prStore.recognizedCategory, productName: prStore.recognizedProductName, skus: prStore.recognizedSkus }, log })
+    await doChain({ contextId: prStore.contextId, pickedKeys: prStore.picked, storeProfile: storesStore.targetProfile || '', folderName: prStore.folderName, recognized: { category: prStore.recognizedCategory, productName: prStore.recognizedProductName, skus: prStore.recognizedSkus }, log,
+      skuRefs: st.sku, hadDetailRefs: st.detail.length > 0 })
     prStore.msg = '✓ 全自动完成：抽卡→筛图→详情/SKU图→方案→定价→上新成功。'; prStore.msgType = 'ok'
   } catch (e) {
     prStore.chainLog = '✗ 失败：' + e.message; prStore.msg = '全自动链失败：' + e.message; prStore.msgType = 'err'
@@ -445,20 +459,22 @@ async function confirmAndList() {
 
 // doChain: pick → generate-layout → step2(详情图+SKU图) → from-context
 // log 回调写各自的 chainLog，避免批量模式下日志错写到单商品 prStore.chainLog
-async function doChain({ contextId, pickedKeys, storeProfile, folderName, recognized, log }) {
+// skuRefs: 用户提供的 SKU 图参考(非空则按尺寸直挂方案 item,不AI生成)
+// hadDetailRefs: 建 context 时是否已直传详情图参考(是则 step2 跳过AI详情图生成,避免被清空重生)
+async function doChain({ contextId, pickedKeys, storeProfile, folderName, recognized, log, skuRefs, hadDetailRefs }) {
   // 1) 筛选覆写
   log('① 覆写选定主图…')
   const p = await api.post('/api/product-replace/pick', { contextId, keys: pickedKeys })
   if (p.error) throw new Error(p.error)
 
-  // 2) 生成布局(SKU方案+AI标题+算价)
+  // 2) 生成布局(SKU方案+AI标题+算价)，sku 非空时按尺寸把参考图直挂到方案 item(不AI生成)
   log('② 生成方案/标题/定价…')
   const rec = recognized || {}
   const started = await api.post('/api/semi-auto/generate-layout', {
     contextId,
     category: rec.category || ctxStore.category || '',
     productName: rec.productName || ctxStore.mainItem || folderName || '',
-    skus: rec.skus || [], sku: [],
+    skus: rec.skus || [], sku: skuRefs || [],
     planCount: settings.settings.defaultPlanCount || 1,
     profitRate: 0,
   })
@@ -470,13 +486,13 @@ async function doChain({ contextId, pickedKeys, storeProfile, folderName, recogn
   }
   await ctxStore.adopt('product-replace', contextId)
 
-  // 3) step2: 生成详情图 + 逐SKU专属图
+  // 3) step2: 补生详情图(已直传详情图参考则跳过,避免被清空重生) + 逐SKU专属图(已挂图的会被 skuOnlyMissing 跳过)
   log('③ 生成详情图 + SKU图…')
   const planIdx = ctxStore.current?.structure?.selectedPlanIndex || 0
   const d2 = await api.post('/api/flow/step2', {
     contextId, planIndex: planIdx,
     accWhiteImages: [], templateId: '',
-    genDetail: true, genSku: true, skuOnlyMissing: true,
+    genDetail: !hadDetailRefs, genSku: true, skuOnlyMissing: true,
   })
   if (d2.error) throw new Error(d2.error)
   if (!d2.taskId) throw new Error('step2 未返回 taskId')
@@ -544,7 +560,9 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
       程序对每张参考图只替换其中的产品主体、尽量保留构图，靠抽卡随机性凑满 {{ prStore.count }} 张，
       人工筛 6 张后全自动出方案/定价/详情图/SKU图/上新。<br>
       单商品模式：<b>选到商品层文件夹</b>（内含「白底图」「参考图」两个子目录）。
-      批量模式：选含「<b>店铺名/商品名</b>」两层结构的根目录，程序自动分组按顺序跑完。
+      批量模式：选含「<b>店铺名/商品名</b>」两层结构的根目录，程序自动分组按顺序跑完。<br>
+      可选：再加「<b>详情图</b>」「<b>SKU图</b>」两个子目录，有则直接复用这些参考图（不走 AI 生成），
+      没有则维持现状全自动生成。
     </el-alert>
 
     <div class="mode-bar">

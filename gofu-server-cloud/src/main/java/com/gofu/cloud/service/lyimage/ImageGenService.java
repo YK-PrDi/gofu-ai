@@ -211,6 +211,210 @@ public class ImageGenService {
                 route, skuName, refRoles, prompt == null ? 0 : prompt.length(), prompt);
     }
 
+    /** {@link #buildShelfSkuPrompt} 的返回值：组装好的 prompt + 送去 API 的参考图 + 各参考图角色（供日志用）。 */
+    record ShelfSkuPromptResult(String prompt, List<File> refs, List<String> refRoles) {}
+
+    /**
+     * R3 架类通用 SKU 图的 prompt + 参考图组装（08.07 从 {@link #generateSkuImage} 里抽出的纯函数）。
+     *
+     * <p>为什么抽出：08.06 doc 记录过"SKU 路径离线验不了"——promptlab 只支持 main/detail/kaipin，
+     * 因为这段组装原来跟 HTTP 调用循环揉在一起，没法反射单独调。抽出后行为完全不变，
+     * 只是把"选构图 → 剥产品词 → 套模板占位符"这段纯字符串逻辑挪出来，供 promptlab 反射调用。
+     *
+     * @param leaf 叶子类目（如"锅盖架"）
+     * @param shelfSkuHint 主件名 + skuName，供 shelfPick 挑款式分组
+     * @param hasWhiteBg/whiteBgRef 白底图（入口已保证非空）
+     * @param hasRef/ref 营销主图（可选，作背景基调参考）
+     * @param bgStyleOverride 主图背景风格描述（整批只分析一次）
+     * @param colorOnly 纯颜色名
+     */
+    ShelfSkuPromptResult buildShelfSkuPrompt(String leaf, String shelfSkuHint, boolean hasWhiteBg, File whiteBgRef,
+                                             boolean hasRef, File ref, String bgStyleOverride, String colorOnly) {
+        com.gofu.cloud.service.lyimage.PromptTemplateService.ShelfPick pick = templateService.shelfPick(leaf, shelfSkuHint);
+        if (pick == null)
+            throw new RuntimeException("架类构图缺失(叶子类目=" + leaf + ")，请检查 shelf-prompts.json 是否含该类目");
+        // 08.06 ②档开关：SKU 图是否摆被收纳物。false = 空架（当前）。
+        //   详细理由见下方 storageItemsHint 处的长注释；恢复摆物只改这一处。
+        final boolean SKU_WITH_STORAGE_ITEMS = false;
+        String shelfSeg = pick.prompt();
+        // 修(#5 08.03 三轮·用户指示"提示词里不用描述参考图的产品，只要参考图的构图就行了")：
+        //   前两轮都在"保留别款商品描述 + 想办法压住它"，实测都压不住(一轮追加作废声明无效、
+        //   二轮挪到末尾隔离仍被用户实测到 SKU 又变产品)。既然参考*图片*本身已经承载了构图信息，
+        //   那段描述别款商品的*文字*就是纯负担 —— 直接从源头剥掉，只留与产品无关的构图信息。
+        //   有白底图时才剥(无白底图得靠文字画,不能剥)。
+        if (hasWhiteBg) {
+            String stripped = stripProductWordsFromComposition(shelfSeg);
+            log.info("架类构图文字剥离产品描述: {} 字 → {} 字", shelfSeg.length(), stripped.length());
+            shelfSeg = stripped;
+        }
+        String shelfTpl = PromptLoader.load("prompt/image-shelf-main.txt");
+        String shelfPrompt = shelfTpl
+            .replace("{{shelfPrompt}}", shelfSeg)
+            .replace("{{colorName}}", colorOnly);
+        // 配套参考图作构图底（refs 第一张权重最高）+ 商品白底图锁主体
+        File shelfBase = templateService.shelfRefFile(leaf, pick.group(), pick.ref());
+        List<File> shelfRefs = new java.util.ArrayList<>();
+        // ── 08.04 已废除「路线2 / R2」（落地锅盖架无白底图兜底）──────────────────────────
+        //  原实现：无白底图时，Java 把「米奇款预制架体照 + 锅盖/砧板收纳物」合成一张构图底当
+        //  最高权重参考图，配 image-shelf-floorlid.txt 让 AI 照它画（理由是"AI 从零画架体必崩"）。
+        //
+        //  为什么废：它的触发门槛是 `!hasWhiteBg`，而按产品定义**这个状态根本不该走到生图**——
+        //  没有白底图就没有本款的真实锚点，画出来的只是"一个看起来像锅盖架的东西"，不是这款商品。
+        //  用户 08.04 定的规则：快麦查不到白底图就让用户去快麦补，补不上就不生图。用户按
+        //  「品类-快麦编码」规范命名文件夹的目的正是让系统能凭编码去快麦取白底图，用户自己
+        //  从不提供白底图子目录。所以"无白底图"是个该被拦下来的错误态，不是一种要支持的降级模式。
+        //  给一条本该被拦掉的路径优化 prompt 质量 = 给死路铺砖。
+        //
+        //  连带删除：`isRealLidRack`/`floorHint` 判据、`compositeShelfFloorLid` 调用、
+        //  `image-shelf-floorlid.txt` 的加载、以及那段"无白底图时改写序号说明"的补丁
+        //  （那个补丁本身就是在给一条不该存在的路径打图文错位的补丁）。
+        //  `ShowerCompositor.compositeShelfFloorLid`、`image-shelf-floorlid.txt`、
+        //  `assets/base/shelf-落地锅盖架-米奇款.png`、`assets/collectibles/*` 均已无调用方，
+        //  暂留不删（属未使用资产，删除另议，不在本次改动范围）。
+        //  现在无白底图会在本方法入口直接抛错，压根到不了这里。
+
+        // 参考图组装：白底图=唯一主体锚（入口已保证非空），一律丢弃预制产品照
+        // （避免实物被画成预制那款，不再对锅盖架开例外）。
+        shelfRefs.add(whiteBgRef);   // 白底图 = 唯一主体锚（入口已保证非空）
+        // 注：`shelfBase`（构图库里为该条目配的预制产品照）**一律不作参考图**。
+        //   0c 起就是这个原则：白底图在时预制照会把实物带成预制那款（小熊锅盖架被 img2img 成米奇款）。
+        //   它现在只用于上面那条日志（记录库里配了哪张），不进 refs。
+        // 主图追加为背景参考：白底图已锁主体，主图放最末只用于背景色调/氛围参考，权重最低。
+        // 修(#1 08.02)：原来只给图不给文字描述，模型容易忽略最后一张图的背景而自行另编场景。
+        //   补上主图背景的**文字**描述(bgStyleOverride = analyzeBackgroundStyleOnce(选定主图) 的产出，
+        //   整批只分析一次)，图+文双管：背景以选定主图为准，构图库只管版式。
+        String mainImgBgHint = "";
+        if (hasRef && hasWhiteBg) {
+            shelfRefs.add(ref);
+            mainImgBgHint = "【背景基调·严格参照最后一张主图】最后一张参考图是营销主图，**背景色调、光影层次与氛围必须与其一致**。白底图只锁产品主体，背景跟主图走，不要另换颜色或改成纯色影棚背景。";
+            if (bgStyleOverride != null && !bgStyleOverride.isBlank()) {
+                mainImgBgHint += "\n该主图的背景基调为：" + bgStyleOverride
+                               + "\n若上面【构图·按本品种方案】的文字描述了不同的场景/背景/台面/墙面颜色，**一律以本段主图背景基调为准**。";
+            }
+        }
+        // 构图参考图说明（{{compositionRefHint}}）：08.04 起恒为空，整段逻辑已删。
+        //   原来只在"refs 里有真实预制参考图"时才提示 AI"参考图里的商品是别款、换成本款"。
+        //   R2 废除 + 预制图一律丢弃后，refs 里只剩白底图(+可选主图作背景参考)，
+        //   **不存在**"除白底图以外的构图参考图"，故这段话永远不该出现。
+        //   ⚠ 这条约束反过来更要紧：只有白底图时若冒出这段话，AI 会把白底图产品当"别款"替换掉
+        //   （正是它当年要防的错）。日后若重新引入预制参考图，必须连带恢复这段说明。
+        // {{occlusionRefHint}}（08.06「路A」二轮）：把遮挡关系从"用文字讲"改成"指着实拍图看"。
+        //   前两轮（卯批改写法、午批调位置+精简）都在文字里找措辞，实测均未治住穿模；
+        //   而本项目唯一真正管住过模型的机制是**给图当锚**（白底图锁结构，实测有效）。
+        //   最后那张主图是真实拍摄的，锅盖/砧板与杆件的前后关系天然物理正确，不需模型推理。
+        // ⚠ 位置：本段占位符放在模板【判定标准】之后（约 30% 处）而**不是**跟 mainImgBgHint
+        //   一起挂在 85%。一轮曾把它并进 mainImgBgHint，实测穿模未改善——按 08.02 已坐实的
+        //   「位置比措辞更决定结果」，埋在 85% 的指令没有执行力，等于没公平验过。
+        //   现在它与【三维层级】同处高权重区，构成"文字讲层序 + 实拍图示范"的图文双管。
+        // ⚠ 护栏：该图在产品替换流程里是**被替换掉的旧款**（别款）。08.04 废弃预制参考图的原因
+        //   正是"模型照着参考图画、把白底图那款替换掉"（虚假宣传，比穿模严重）。故必须把
+        //   "只借遮挡关系、产品一律以白底图为准"写进同一段。本次不新增参考图，只是多榨一层信号。
+        // 08.06 ②档连带：这段讲的是"照主图画**被收纳物**与杆件的前后关系"，
+        //   空架模式下画面里没有收纳物 → 该指令指向一个不存在的对象，必须一起关掉，
+        //   否则等于告诉模型"去照着摆放关系画"，反而可能诱导它把收纳物加回来。
+        // 08.07 修我自己昨天的错：②档当时把**整段**关掉了，可这段是两件事拼在一起的——
+        //   前半"照主图画收纳物与杆件的遮挡关系"确实随空架失效，
+        //   但后半"若该图产品与白底图不是同一款，一律以白底图为准、绝不照它画产品本身"
+        //   防的是**别款产品污染**，与摆不摆收纳物毫无关系，不该被一起关掉。
+        //   而这条护栏恰恰是眼下最要紧的：这张 ref 取自 ctx.mainImages[0]，产品替换链
+        //   产出的主图本身就是"本款白底图 + 别款竞品图"的混血（见 genReplaceMains 处注释），
+        //   继承进 SKU 后，没有这句就没有任何东西拦着模型照那张混血图画产品。
+        //   故拆成两段：遮挡关系跟随空架开关，别款护栏**无条件保留**。
+        String occlusionRefHint = (hasRef && hasWhiteBg && SKU_WITH_STORAGE_ITEMS)
+            ? "【遮挡关系·照最后一张主图的前后关系画】最后一张参考图是实拍营销主图，其中被收纳物（锅盖/砧板等）与架体杆件的**前后遮挡关系是真实拍摄的、物理正确的**：照它画——谁在前、谁把谁挡住、边界在哪里断开、接触点落在哪。**只借这个前后关系**。"
+            : "";
+        // 别款护栏：只要送了那张 ref 就必须给，与空架无关。
+        // ⚠ 措辞范围（08.07 三轮教训）：这句只否定"那张图里**架体自身的结构**"，
+        //   不能写成"那张图的产品信息一律作废"——产品替换那条链上正是这么写砸的：
+        //   模型会把整张参考图当不可信来源直接弃用，出图退化成同一视角同一背景的空架子。
+        String refIsOtherModelGuard = (hasRef && hasWhiteBg)
+            ? "\n【最后一张参考图·产品结构不看它】最后一张参考图里的产品**可能不是本款**（它常来自产品替换环节、或是别款成品图）。**仅**它那个架体自身的结构（层数、杆件走向、卡槽样式、托盘形状、品牌标识）与本次无关，产品本体只以白底图为准、**绝不照它画产品本身**，也不要为了贴合它的轮廓而改变本款的真实结构。它的背景、光影与氛围仍照上文要求参照。\n"
+            : "";
+        String compositionRefHint = "";
+        // ── 08.06 ②档：SKU 图默认**空架**（不摆被收纳物）───────────────────────────────
+        //   背景：架类穿模连治四轮无效（抽象禁令→441字分层作画→写死"下部在前上部在后"→
+        //   改成"跟卡槽角度走"），最后一轮盖虽然真倾斜了但**倾角乱七八糟**，比原先竖直更糟。
+        //   规律：这四轮里凡「删掉错误/矛盾信息」的改动都有效（删别款吸盘描述→吸盘消失；
+        //   删 COMP_TASK/负向兜底→无倒退），凡「增加几何/渲染约束」的一次都没成功
+        //   （AO 接触阴影指令写了两轮，模型从不执行）。结论：不是措辞问题，
+        //   是 gpt-image-2 在「细杆框架 × 板状物斜靠 × 多件叠放」这种几何上做不到遮挡推理。
+        //   → 换路子：穿模全部发生在「盖/砧板与前方波浪杠交叠」处，那么 SKU 图**不摆收纳物**
+        //   就从源头消掉这个交叠。SKU 图是规格展示图，08.06 那张「加厚材质更耐用」的 SKU 图
+        //   本来就没摆锅盖、用户未提异议；而主图仍必须摆（用户 08.05 明确"锅盖架上必须有锅盖，
+        //   那是功能演示"），主图走 buildSeriesPrompt 不经本模板，故此开关只影响 SKU。
+        //   日后若要恢复"SKU 也摆收纳物"，把常量改 true 即可，两段约束原文都保留在下面。
+        String storageItemsHint = SKU_WITH_STORAGE_ITEMS
+            ? """
+              【物理咬合·被收纳物是怎么架在架子上的·最易出错处】
+              先想清楚收纳物**靠什么受力**，再决定谁遮住谁。
+              ① 下沿落进接水盘内或卡槽底部，与盘底/槽底**贴实**（能看见下沿被槽壁夹住、或压在盘面上留下接触阴影），不许悬在上方；
+              ② 盖面靠在框条上被顶住，接触处要有压迫感，不是虚虚地挨着；
+              ③ 框条与盖面每一处重叠都必须**二者之一被完全遮挡**，不得互相嵌入、边缘融成一条线或直接穿过去。
+              盖面上的圆形握把/提手长在盖面上、跟盖面保持同一朝向，不得单独浮在空中。
+              多件收纳物之间也有前后：靠后的那件被靠前的那件部分遮住，不得边缘融合成一体。
+              【收纳物·必须与本款功能相符】
+              画面里摆放的被收纳物必须是**与白底图这款产品的真实功能相符**的物品（筷筒放筷子/勺铲，锅盖架放锅盖，杯架放杯子，毛巾架放毛巾），不要照搬下方版式参考文字里提到的那些物品。只能架在**白底图这款产品实际存在的**承载结构上（卡位/层板/挂位/接水盘），且不得遮挡或改变产品本身的结构呈现。""".trim()
+            : """
+              【空架展示·不摆任何被收纳物】
+              本图是规格展示图，**架体保持空置**：卡位/层板/挂位/接水盘里**一律不放**锅盖、砧板、杯子、毛巾等任何物品，也不放装饰道具。画面只有产品本体与场景。
+              下方版式方案文字里若提到摆了什么物品（锅盖/砧板/杯子等），**一律忽略**，只借它的版式（视角、主体位置占比、信息栏分区、文字块位置）。""".trim();
+        // 收纳物相关的自检条目同样只在摆物时才需要（空架时无物可穿模）。
+        String occlusionSelfCheck = SKU_WITH_STORAGE_ITEMS
+            ? "\n· 凡是架体杆件与收纳物在画面上重叠的地方，**必须二者之一被另一个完全遮挡**，绝不允许出现\"杆件从收纳物中间穿过去\"\"收纳物的边缘嵌进杆件里\"\"两者边缘融成一条线\"\"杆件在收纳物表面若隐若现\"这四种情形。"
+            + "\n· 每件收纳物与承载面（卡槽/层板/盘底）之间要看得见**接触**：有落实的接触点、贴合的边界、以及朝光源反方向的落地阴影。看不出它靠什么支撑住 = 画错了。"
+            + "\n· 玻璃锅盖等透明件：透过它能看到后面的东西（这是透明），但它的**金属边圈与提手是不透明实体**，与杆件重叠处必须有明确的前后遮挡，不能互相透视穿插。"
+            : "";
+        // 08.06 A档：「挂钩/五金类·避免过度特写」那段原来**无条件**注入模板正文，
+        //   但段首自己写着"若本款为挂钩类或结构简单的五金件"——对锅盖架/置物架/沥水架等
+        //   非挂钩品类是每张白扔 122 字（说的是别的品类该怎么办）。改为按 leaf 条件注入：
+        //   命中挂钩/五金类才给。判据与 PromptTemplateService:539 的 shelfLike 同源思路，
+        //   但这里要的是"挂钩类"这个更窄的集合，故只认 挂钩/挂杆/五金/挂片，不认 架/挂件。
+        boolean hookLike = leaf.contains("挂钩") || leaf.contains("挂杆")
+                        || leaf.contains("五金") || leaf.contains("挂片");
+        String hardwareCloseupHint = hookLike
+            ? "\n【挂钩/五金类·避免过度特写细节·降售后】\n本款是挂钩类/结构简单的五金件：功能小图与细节图**只做整体或半身景别**，不要对钩头、贴纸、印字、边角、注塑毛边做微距特写放大（这些是 AI 最易出错、最易招售后的地方），用整体使用场景带过即可。\n"
+            : "";
+        // 08.06 A档：场景描述二选一，不再两段并列。
+        //   有主图参考时（hasRef&&hasWhiteBg，最常见路径）背景基调已由 mainImgBgHint 精确指定
+        //   （"背景色调/光影层次/氛围必须与主图一致"），模板原本那句"符合该品类真实使用环境
+        //   （厨房台面/墙面/门板/浴室墙角等）"就成了更弱的泛述，两段并列还互相拉扯
+        //   （一个说跟主图走、一个说按品类环境自选）。故有主图时只留 mainImgBgHint，
+        //   无主图时才用模板那句品类泛述兜底。
+        String sceneHint = mainImgBgHint.isBlank()
+            ? "写实电商场景，符合该品类真实使用环境（厨房台面/墙面/门板/浴室墙角等）；"
+            : mainImgBgHint + "\n";
+        // 修(#1 08.02 二轮)：构图库 prompt 文本把「另一款商品」写得极细（如杯架方案写死
+        //   "枪灰色碳钢杯架/上下两层/白色保温杯+玻璃杯+马克杯"）。预制*图片*在有白底图时已被
+        //   dropPresetRef 丢掉，但这段*文字*仍整段留着 → 筷子筒被画成杯架(用户08.02反馈)。
+        //   一轮只在文字后面追加一段"作废声明"，实测无效(shots/ab-A-current.jpg 仍是杯架+杯子)：
+        //   根因是**位置**而非措辞 —— 别款商品的完整描述在第43字(最高权威位)，作废声明是第270字
+        //   的事后追认，模型按先入为主执行。
+        //   二轮改法：模板结构重排(白底图主体锁提到最前、别款描述隔离到末尾并包在"仅供借版式"
+        //   分隔线内)，A/B 实测通过(shots/ab-B-subjectfirst.jpg 出真实筷子筒+酒红框+小熊印花，
+        //   版式仍照库)。此处只保留"无白底图时"的兜底提示；有白底图的强约束已固化进模板正文。
+        // {{compositionTextOverride}}：08.04 起恒为空。原来是"无白底图时"的兜底提示
+        //   （"只能依据下方版式方案的文字描述作画"）——那是让模型**凭别款商品的文字描述臆造本款**，
+        //   本方法入口的硬闸已经让这个状态到不了这里。日后若重新允许无白底图生图，
+        //   要连带重新设计这段，并解决它自带的图文矛盾（模板要求忠于白底图、这段却说没有白底图）。
+        String compositionTextOverride = "";
+        shelfPrompt = shelfPrompt.replace("{{occlusionRefHint}}", occlusionRefHint)
+                                 .replace("{{sceneHint}}", sceneHint)
+                                 .replace("{{refIsOtherModelGuard}}", refIsOtherModelGuard)
+                                 .replace("{{storageItemsHint}}", storageItemsHint)
+                                 .replace("{{occlusionSelfCheck}}", occlusionSelfCheck)
+                                 .replace("{{compositionRefHint}}", compositionRefHint)
+                                 .replace("{{hardwareCloseupHint}}", hardwareCloseupHint)
+                                 .replace("{{compositionTextOverride}}", compositionTextOverride);
+        log.info("架类生图: 叶子={}, 组={}, 库里配了预制图={}({}, 08.04起一律不用作参考图), 白底图={}",
+                leaf, pick.group(), shelfBase != null, pick.ref(), hasWhiteBg);
+        // 08.04：R2 已废，架类只剩这一条路（R3 架类通用，模板 image-shelf-main.txt——
+        //   08.02 做过主体锁前置 + 别款描述末尾隔离的那条）。
+        List<String> shelfRoles = new java.util.ArrayList<>();
+        shelfRoles.add("白底图(主体锚)");   // 入口已保证非空
+        if (hasRef && hasWhiteBg) shelfRoles.add("主图(背景基调参考·权重最低)");
+        return new ShelfSkuPromptResult(shelfPrompt, shelfRefs, shelfRoles);
+    }
+
     /** 人像参考图：从 classpath assets/portrait.png 落地到用户目录一次，返回文件。失败返回 null。 */
     private File portraitRefFile() {
         try {
@@ -519,188 +723,12 @@ public class ImageGenService {
             int sp = ptTail.indexOf(' ');
             String leaf = sp > 0 ? ptTail.substring(0, sp).trim() : ptTail;
             String shelfSkuHint = ((sp > 0 ? ptTail.substring(sp + 1) : "") + " " + (skuName == null ? "" : skuName)).trim();
-            com.gofu.cloud.service.lyimage.PromptTemplateService.ShelfPick pick = templateService.shelfPick(leaf, shelfSkuHint);
-            if (pick == null)
-                throw new RuntimeException("架类构图缺失(叶子类目=" + leaf + ")，请检查 shelf-prompts.json 是否含该类目");
-            // 08.06 ②档开关：SKU 图是否摆被收纳物。false = 空架（当前）。
-            //   详细理由见下方 storageItemsHint 处的长注释；恢复摆物只改这一处。
-            final boolean SKU_WITH_STORAGE_ITEMS = false;
-            String shelfSeg = pick.prompt();
-            // 修(#5 08.03 三轮·用户指示"提示词里不用描述参考图的产品，只要参考图的构图就行了")：
-            //   前两轮都在"保留别款商品描述 + 想办法压住它"，实测都压不住(一轮追加作废声明无效、
-            //   二轮挪到末尾隔离仍被用户实测到 SKU 又变产品)。既然参考*图片*本身已经承载了构图信息，
-            //   那段描述别款商品的*文字*就是纯负担 —— 直接从源头剥掉，只留与产品无关的构图信息。
-            //   有白底图时才剥(无白底图得靠文字画,不能剥)。
-            if (hasWhiteBg) {
-                String stripped = stripProductWordsFromComposition(shelfSeg);
-                log.info("架类构图文字剥离产品描述: {} 字 → {} 字", shelfSeg.length(), stripped.length());
-                shelfSeg = stripped;
-            }
-            String shelfTpl = PromptLoader.load("prompt/image-shelf-main.txt");
-            String shelfPrompt = shelfTpl
-                .replace("{{shelfPrompt}}", shelfSeg)
-                .replace("{{colorName}}", colorOnly);
-            // 配套参考图作构图底（refs 第一张权重最高）+ 商品白底图锁主体
-            File shelfBase = templateService.shelfRefFile(leaf, pick.group(), pick.ref());
-            List<File> shelfRefs = new java.util.ArrayList<>();
-            // ── 08.04 已废除「路线2 / R2」（落地锅盖架无白底图兜底）──────────────────────────
-            //  原实现：无白底图时，Java 把「米奇款预制架体照 + 锅盖/砧板收纳物」合成一张构图底当
-            //  最高权重参考图，配 image-shelf-floorlid.txt 让 AI 照它画（理由是"AI 从零画架体必崩"）。
-            //
-            //  为什么废：它的触发门槛是 `!hasWhiteBg`，而按产品定义**这个状态根本不该走到生图**——
-            //  没有白底图就没有本款的真实锚点，画出来的只是"一个看起来像锅盖架的东西"，不是这款商品。
-            //  用户 08.04 定的规则：快麦查不到白底图就让用户去快麦补，补不上就不生图。用户按
-            //  「品类-快麦编码」规范命名文件夹的目的正是让系统能凭编码去快麦取白底图，用户自己
-            //  从不提供白底图子目录。所以"无白底图"是个该被拦下来的错误态，不是一种要支持的降级模式。
-            //  给一条本该被拦掉的路径优化 prompt 质量 = 给死路铺砖。
-            //
-            //  连带删除：`isRealLidRack`/`floorHint` 判据、`compositeShelfFloorLid` 调用、
-            //  `image-shelf-floorlid.txt` 的加载、以及那段"无白底图时改写序号说明"的补丁
-            //  （那个补丁本身就是在给一条不该存在的路径打图文错位的补丁）。
-            //  `ShowerCompositor.compositeShelfFloorLid`、`image-shelf-floorlid.txt`、
-            //  `assets/base/shelf-落地锅盖架-米奇款.png`、`assets/collectibles/*` 均已无调用方，
-            //  暂留不删（属未使用资产，删除另议，不在本次改动范围）。
-            //  现在无白底图会在本方法入口直接抛错，压根到不了这里。
 
-            // 参考图组装：白底图=唯一主体锚（入口已保证非空），一律丢弃预制产品照
-            // （避免实物被画成预制那款，不再对锅盖架开例外）。
-            shelfRefs.add(whiteBgRef);   // 白底图 = 唯一主体锚（入口已保证非空）
-            // 注：`shelfBase`（构图库里为该条目配的预制产品照）**一律不作参考图**。
-            //   0c 起就是这个原则：白底图在时预制照会把实物带成预制那款（小熊锅盖架被 img2img 成米奇款）。
-            //   它现在只用于上面那条日志（记录库里配了哪张），不进 refs。
-            // 主图追加为背景参考：白底图已锁主体，主图放最末只用于背景色调/氛围参考，权重最低。
-            // 修(#1 08.02)：原来只给图不给文字描述，模型容易忽略最后一张图的背景而自行另编场景。
-            //   补上主图背景的**文字**描述(bgStyleOverride = analyzeBackgroundStyleOnce(选定主图) 的产出，
-            //   整批只分析一次)，图+文双管：背景以选定主图为准，构图库只管版式。
-            String mainImgBgHint = "";
-            if (hasRef && hasWhiteBg) {
-                shelfRefs.add(ref);
-                mainImgBgHint = "【背景基调·严格参照最后一张主图】最后一张参考图是营销主图，**背景色调、光影层次与氛围必须与其一致**。白底图只锁产品主体，背景跟主图走，不要另换颜色或改成纯色影棚背景。";
-                if (bgStyleOverride != null && !bgStyleOverride.isBlank()) {
-                    mainImgBgHint += "\n该主图的背景基调为：" + bgStyleOverride
-                                   + "\n若上面【构图·按本品种方案】的文字描述了不同的场景/背景/台面/墙面颜色，**一律以本段主图背景基调为准**。";
-                }
-            }
-            // 构图参考图说明（{{compositionRefHint}}）：08.04 起恒为空，整段逻辑已删。
-            //   原来只在"refs 里有真实预制参考图"时才提示 AI"参考图里的商品是别款、换成本款"。
-            //   R2 废除 + 预制图一律丢弃后，refs 里只剩白底图(+可选主图作背景参考)，
-            //   **不存在**"除白底图以外的构图参考图"，故这段话永远不该出现。
-            //   ⚠ 这条约束反过来更要紧：只有白底图时若冒出这段话，AI 会把白底图产品当"别款"替换掉
-            //   （正是它当年要防的错）。日后若重新引入预制参考图，必须连带恢复这段说明。
-            // {{occlusionRefHint}}（08.06「路A」二轮）：把遮挡关系从"用文字讲"改成"指着实拍图看"。
-            //   前两轮（卯批改写法、午批调位置+精简）都在文字里找措辞，实测均未治住穿模；
-            //   而本项目唯一真正管住过模型的机制是**给图当锚**（白底图锁结构，实测有效）。
-            //   最后那张主图是真实拍摄的，锅盖/砧板与杆件的前后关系天然物理正确，不需模型推理。
-            // ⚠ 位置：本段占位符放在模板【判定标准】之后（约 30% 处）而**不是**跟 mainImgBgHint
-            //   一起挂在 85%。一轮曾把它并进 mainImgBgHint，实测穿模未改善——按 08.02 已坐实的
-            //   「位置比措辞更决定结果」，埋在 85% 的指令没有执行力，等于没公平验过。
-            //   现在它与【三维层级】同处高权重区，构成"文字讲层序 + 实拍图示范"的图文双管。
-            // ⚠ 护栏：该图在产品替换流程里是**被替换掉的旧款**（别款）。08.04 废弃预制参考图的原因
-            //   正是"模型照着参考图画、把白底图那款替换掉"（虚假宣传，比穿模严重）。故必须把
-            //   "只借遮挡关系、产品一律以白底图为准"写进同一段。本次不新增参考图，只是多榨一层信号。
-            // 08.06 ②档连带：这段讲的是"照主图画**被收纳物**与杆件的前后关系"，
-            //   空架模式下画面里没有收纳物 → 该指令指向一个不存在的对象，必须一起关掉，
-            //   否则等于告诉模型"去照着摆放关系画"，反而可能诱导它把收纳物加回来。
-            // 08.07 修我自己昨天的错：②档当时把**整段**关掉了，可这段是两件事拼在一起的——
-            //   前半"照主图画收纳物与杆件的遮挡关系"确实随空架失效，
-            //   但后半"若该图产品与白底图不是同一款，一律以白底图为准、绝不照它画产品本身"
-            //   防的是**别款产品污染**，与摆不摆收纳物毫无关系，不该被一起关掉。
-            //   而这条护栏恰恰是眼下最要紧的：这张 ref 取自 ctx.mainImages[0]，产品替换链
-             //   产出的主图本身就是"本款白底图 + 别款竞品图"的混血（见 genReplaceMains 处注释），
-            //   继承进 SKU 后，没有这句就没有任何东西拦着模型照那张混血图画产品。
-            //   故拆成两段：遮挡关系跟随空架开关，别款护栏**无条件保留**。
-            String occlusionRefHint = (hasRef && hasWhiteBg && SKU_WITH_STORAGE_ITEMS)
-                ? "【遮挡关系·照最后一张主图的前后关系画】最后一张参考图是实拍营销主图，其中被收纳物（锅盖/砧板等）与架体杆件的**前后遮挡关系是真实拍摄的、物理正确的**：照它画——谁在前、谁把谁挡住、边界在哪里断开、接触点落在哪。**只借这个前后关系**。"
-                : "";
-            // 别款护栏：只要送了那张 ref 就必须给，与空架无关。
-            // ⚠ 措辞范围（08.07 三轮教训）：这句只否定"那张图里**架体自身的结构**"，
-            //   不能写成"那张图的产品信息一律作废"——产品替换那条链上正是这么写砸的：
-            //   模型会把整张参考图当不可信来源直接弃用，出图退化成同一视角同一背景的空架子。
-            String refIsOtherModelGuard = (hasRef && hasWhiteBg)
-                ? "\n【最后一张参考图·产品结构不看它】最后一张参考图里的产品**可能不是本款**（它常来自产品替换环节、或是别款成品图）。**仅**它那个架体自身的结构（层数、杆件走向、卡槽样式、托盘形状、品牌标识）与本次无关，产品本体只以白底图为准、**绝不照它画产品本身**，也不要为了贴合它的轮廓而改变本款的真实结构。它的背景、光影与氛围仍照上文要求参照。\n"
-                : "";
-            String compositionRefHint = "";
-            // ── 08.06 ②档：SKU 图默认**空架**（不摆被收纳物）───────────────────────────────
-            //   背景：架类穿模连治四轮无效（抽象禁令→441字分层作画→写死"下部在前上部在后"→
-            //   改成"跟卡槽角度走"），最后一轮盖虽然真倾斜了但**倾角乱七八糟**，比原先竖直更糟。
-            //   规律：这四轮里凡「删掉错误/矛盾信息」的改动都有效（删别款吸盘描述→吸盘消失；
-            //   删 COMP_TASK/负向兜底→无倒退），凡「增加几何/渲染约束」的一次都没成功
-            //   （AO 接触阴影指令写了两轮，模型从不执行）。结论：不是措辞问题，
-            //   是 gpt-image-2 在「细杆框架 × 板状物斜靠 × 多件叠放」这种几何上做不到遮挡推理。
-            //   → 换路子：穿模全部发生在「盖/砧板与前方波浪杠交叠」处，那么 SKU 图**不摆收纳物**
-            //   就从源头消掉这个交叠。SKU 图是规格展示图，08.06 那张「加厚材质更耐用」的 SKU 图
-            //   本来就没摆锅盖、用户未提异议；而主图仍必须摆（用户 08.05 明确"锅盖架上必须有锅盖，
-            //   那是功能演示"），主图走 buildSeriesPrompt 不经本模板，故此开关只影响 SKU。
-            //   日后若要恢复"SKU 也摆收纳物"，把常量改 true 即可，两段约束原文都保留在下面。
-            String storageItemsHint = SKU_WITH_STORAGE_ITEMS
-                ? """
-                  【物理咬合·被收纳物是怎么架在架子上的·最易出错处】
-                  先想清楚收纳物**靠什么受力**，再决定谁遮住谁。
-                  ① 下沿落进接水盘内或卡槽底部，与盘底/槽底**贴实**（能看见下沿被槽壁夹住、或压在盘面上留下接触阴影），不许悬在上方；
-                  ② 盖面靠在框条上被顶住，接触处要有压迫感，不是虚虚地挨着；
-                  ③ 框条与盖面每一处重叠都必须**二者之一被完全遮挡**，不得互相嵌入、边缘融成一条线或直接穿过去。
-                  盖面上的圆形握把/提手长在盖面上、跟盖面保持同一朝向，不得单独浮在空中。
-                  多件收纳物之间也有前后：靠后的那件被靠前的那件部分遮住，不得边缘融合成一体。
-                  【收纳物·必须与本款功能相符】
-                  画面里摆放的被收纳物必须是**与白底图这款产品的真实功能相符**的物品（筷筒放筷子/勺铲，锅盖架放锅盖，杯架放杯子，毛巾架放毛巾），不要照搬下方版式参考文字里提到的那些物品。只能架在**白底图这款产品实际存在的**承载结构上（卡位/层板/挂位/接水盘），且不得遮挡或改变产品本身的结构呈现。""".trim()
-                : """
-                  【空架展示·不摆任何被收纳物】
-                  本图是规格展示图，**架体保持空置**：卡位/层板/挂位/接水盘里**一律不放**锅盖、砧板、杯子、毛巾等任何物品，也不放装饰道具。画面只有产品本体与场景。
-                  下方版式方案文字里若提到摆了什么物品（锅盖/砧板/杯子等），**一律忽略**，只借它的版式（视角、主体位置占比、信息栏分区、文字块位置）。""".trim();
-            // 收纳物相关的自检条目同样只在摆物时才需要（空架时无物可穿模）。
-            String occlusionSelfCheck = SKU_WITH_STORAGE_ITEMS
-                ? "\n· 凡是架体杆件与收纳物在画面上重叠的地方，**必须二者之一被另一个完全遮挡**，绝不允许出现\"杆件从收纳物中间穿过去\"\"收纳物的边缘嵌进杆件里\"\"两者边缘融成一条线\"\"杆件在收纳物表面若隐若现\"这四种情形。"
-                + "\n· 每件收纳物与承载面（卡槽/层板/盘底）之间要看得见**接触**：有落实的接触点、贴合的边界、以及朝光源反方向的落地阴影。看不出它靠什么支撑住 = 画错了。"
-                + "\n· 玻璃锅盖等透明件：透过它能看到后面的东西（这是透明），但它的**金属边圈与提手是不透明实体**，与杆件重叠处必须有明确的前后遮挡，不能互相透视穿插。"
-                : "";
-            // 08.06 A档：「挂钩/五金类·避免过度特写」那段原来**无条件**注入模板正文，
-            //   但段首自己写着"若本款为挂钩类或结构简单的五金件"——对锅盖架/置物架/沥水架等
-            //   非挂钩品类是每张白扔 122 字（说的是别的品类该怎么办）。改为按 leaf 条件注入：
-            //   命中挂钩/五金类才给。判据与 PromptTemplateService:539 的 shelfLike 同源思路，
-            //   但这里要的是"挂钩类"这个更窄的集合，故只认 挂钩/挂杆/五金/挂片，不认 架/挂件。
-            boolean hookLike = leaf.contains("挂钩") || leaf.contains("挂杆")
-                            || leaf.contains("五金") || leaf.contains("挂片");
-            String hardwareCloseupHint = hookLike
-                ? "\n【挂钩/五金类·避免过度特写细节·降售后】\n本款是挂钩类/结构简单的五金件：功能小图与细节图**只做整体或半身景别**，不要对钩头、贴纸、印字、边角、注塑毛边做微距特写放大（这些是 AI 最易出错、最易招售后的地方），用整体使用场景带过即可。\n"
-                : "";
-            // 08.06 A档：场景描述二选一，不再两段并列。
-            //   有主图参考时（hasRef&&hasWhiteBg，最常见路径）背景基调已由 mainImgBgHint 精确指定
-            //   （"背景色调/光影层次/氛围必须与主图一致"），模板原本那句"符合该品类真实使用环境
-            //   （厨房台面/墙面/门板/浴室墙角等）"就成了更弱的泛述，两段并列还互相拉扯
-            //   （一个说跟主图走、一个说按品类环境自选）。故有主图时只留 mainImgBgHint，
-            //   无主图时才用模板那句品类泛述兜底。
-            String sceneHint = mainImgBgHint.isBlank()
-                ? "写实电商场景，符合该品类真实使用环境（厨房台面/墙面/门板/浴室墙角等）；"
-                : mainImgBgHint + "\n";
-            // 修(#1 08.02 二轮)：构图库 prompt 文本把「另一款商品」写得极细（如杯架方案写死
-            //   "枪灰色碳钢杯架/上下两层/白色保温杯+玻璃杯+马克杯"）。预制*图片*在有白底图时已被
-            //   dropPresetRef 丢掉，但这段*文字*仍整段留着 → 筷子筒被画成杯架(用户08.02反馈)。
-            //   一轮只在文字后面追加一段"作废声明"，实测无效(shots/ab-A-current.jpg 仍是杯架+杯子)：
-            //   根因是**位置**而非措辞 —— 别款商品的完整描述在第43字(最高权威位)，作废声明是第270字
-            //   的事后追认，模型按先入为主执行。
-            //   二轮改法：模板结构重排(白底图主体锁提到最前、别款描述隔离到末尾并包在"仅供借版式"
-            //   分隔线内)，A/B 实测通过(shots/ab-B-subjectfirst.jpg 出真实筷子筒+酒红框+小熊印花，
-            //   版式仍照库)。此处只保留"无白底图时"的兜底提示；有白底图的强约束已固化进模板正文。
-            // {{compositionTextOverride}}：08.04 起恒为空。原来是"无白底图时"的兜底提示
-            //   （"只能依据下方版式方案的文字描述作画"）——那是让模型**凭别款商品的文字描述臆造本款**，
-            //   本方法入口的硬闸已经让这个状态到不了这里。日后若重新允许无白底图生图，
-            //   要连带重新设计这段，并解决它自带的图文矛盾（模板要求忠于白底图、这段却说没有白底图）。
-            String compositionTextOverride = "";
-            shelfPrompt = shelfPrompt.replace("{{occlusionRefHint}}", occlusionRefHint)
-                                     .replace("{{sceneHint}}", sceneHint)
-                                     .replace("{{refIsOtherModelGuard}}", refIsOtherModelGuard)
-                                     .replace("{{storageItemsHint}}", storageItemsHint)
-                                     .replace("{{occlusionSelfCheck}}", occlusionSelfCheck)
-                                     .replace("{{compositionRefHint}}", compositionRefHint)
-                                     .replace("{{hardwareCloseupHint}}", hardwareCloseupHint)
-                                     .replace("{{compositionTextOverride}}", compositionTextOverride);
-            log.info("架类生图: 叶子={}, 组={}, 库里配了预制图={}({}, 08.04起一律不用作参考图), 白底图={}",
-                    leaf, pick.group(), shelfBase != null, pick.ref(), hasWhiteBg);
-            // 08.04：R2 已废，架类只剩这一条路（R3 架类通用，模板 image-shelf-main.txt——
-            //   08.02 做过主体锁前置 + 别款描述末尾隔离的那条）。
-            List<String> shelfRoles = new java.util.ArrayList<>();
-            shelfRoles.add("白底图(主体锚)");   // 入口已保证非空
-            if (hasRef && hasWhiteBg) shelfRoles.add("主图(背景基调参考·权重最低)");
+            ShelfSkuPromptResult built = buildShelfSkuPrompt(leaf, shelfSkuHint, hasWhiteBg, whiteBgRef,
+                    hasRef, ref, bgStyleOverride, colorOnly);
+            String shelfPrompt = built.prompt();
+            List<File> shelfRefs = built.refs();
+            List<String> shelfRoles = built.refRoles();
             dumpGenPrompt("R3 架类通用", skuName, shelfPrompt, shelfRoles);
             Exception lastShelf = null;
             int maxBackoff = 4;

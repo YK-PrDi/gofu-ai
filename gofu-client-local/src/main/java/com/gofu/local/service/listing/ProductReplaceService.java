@@ -67,21 +67,23 @@ public class ProductReplaceService {
      * @param folderName 「品类-主件名」，用于反推 SKU/品类(下游算价/上新要)
      * @param whiteImgs  产品白底图(要替换进去的主体)，入 whiteImages
      * @param refImgs    N 张构图参考图(被替换的成品图)，仅上传作 refs 透传，不进 mainImages
+     * @param detailImgs 可选详情图参考：非空则直接设进 visual.detailImages(不走AI详情图生成)
      * @param count      总张数(默认 100)
      */
     public void startAsync(String replaceId, String folderName, List<StyleImportService.UpImg> whiteImgs,
-                           List<StyleImportService.UpImg> refImgs, int count) {
+                           List<StyleImportService.UpImg> refImgs, List<StyleImportService.UpImg> detailImgs, int count) {
         Progress pg = new Progress();
         pg.total = count;
         progressMap.put(replaceId, pg);
         pool.submit(() -> {
             try {
-                // 1) 建 context：白底作产品主体入 whiteImages；main/detail/sku 空(参考图不进 mainImages)。
+                // 1) 建 context：白底作产品主体入 whiteImages；main/sku 空(参考图不进 mainImages)；
+                //    detailImgs 非空则直接设进 detailImages(用户提供的详情图参考,不走AI生成)。
                 //    复用 recognizeToContext 顺带反推 SKU/配件/品类，供下游 generate-layout+from-context。
                 pg.phase = "建立商品档案 + 反推 SKU…"; pg.pct = 5;
                 StyleImportService.Progress recPg = new StyleImportService.Progress();
                 Map<String, Object> rec = styleImportService.recognizeToContext(
-                        folderName, List.of(), List.of(), whiteImgs, List.of(), recPg);
+                        folderName, List.of(), detailImgs, whiteImgs, List.of(), recPg);
                 String contextId = String.valueOf(rec.get("contextId"));
                 pg.contextId = contextId;
                 pg.recognized = rec;   // {contextId,category,productName,skus,warnings} 供下游 generate-layout

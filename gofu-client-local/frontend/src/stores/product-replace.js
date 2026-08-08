@@ -41,8 +41,10 @@ export const useProductReplaceStore = defineStore('productReplace', {
     },
     syncBatchItem(idx, item) {
       // 只持久化不含 base64 的字段
-      const { white, refs, ...rest } = item
-      this.batchItems[idx] = { ...rest, refsCount: refs?.length ?? item.refsCount ?? 0, whiteCount: white?.length ?? item.whiteCount ?? 0 }
+      const { white, refs, detail, sku, ...rest } = item
+      this.batchItems[idx] = { ...rest,
+        refsCount: refs?.length ?? item.refsCount ?? 0, whiteCount: white?.length ?? item.whiteCount ?? 0,
+        detailCount: detail?.length ?? item.detailCount ?? 0, skuCount: sku?.length ?? item.skuCount ?? 0 }
     },
   },
   // 不持久化(08.03 二次修正,同 context.js):抽卡进度/已勾选是干活中间态,切页靠内存态就够了

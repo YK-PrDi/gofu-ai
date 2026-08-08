@@ -14,7 +14,11 @@ import org.springframework.stereotype.Service;
  * 让拼多多续期 session/token、回写 cookies 后退出。已登录才刷新，未登录不打扰。
  *
  * <p>与上新/登录互斥（{@link ListingService#isBrowserBusy()}），争用同一 pdd_browser_profile 时跳过本次。
- * 开关：{@code app.pdd.keepalive.enabled}（默认 true）；间隔：{@code app.pdd.keepalive.interval-ms}（默认 8h）。
+ * 间隔：{@code app.pdd.keepalive.interval-ms}（默认 8h）。
+ *
+ * <p><b>仅打包态启用</b>（{@code app.resources-path} 非空，由 launcher 注入）：保活会 headed 弹出浏览器、
+ * 且占用 pdd_browser_profile，开发机上突然弹窗会打断开发。测试机/用户机跑的都是打包版 exe，不受影响。
+ * 开关 {@code app.pdd.keepalive.enabled} 留空=跟随环境；显式配 true/false 可强制覆盖（源码态想单独验保活时配 true）。
  */
 @Service
 public class PddKeepAliveService {
@@ -24,12 +28,22 @@ public class PddKeepAliveService {
     private final ListingService listingService;
     private final StoreService storeService;
 
-    @Value("${app.pdd.keepalive.enabled:true}")
-    private boolean enabled;
+    /** 留空=跟随环境（仅打包态开）；显式 true/false 强制覆盖。 */
+    @Value("${app.pdd.keepalive.enabled:}")
+    private Boolean enabled;
+
+    /** 打包态标志：launcher 注入 app.resources-path，源码态为空。 */
+    @Value("${app.resources-path:}")
+    private String resourcesPath;
 
     public PddKeepAliveService(ListingService listingService, StoreService storeService) {
         this.listingService = listingService;
         this.storeService = storeService;
+    }
+
+    private boolean enabled() {
+        if (enabled != null) return enabled;                       // 显式配置优先
+        return resourcesPath != null && !resourcesPath.isBlank();  // 否则仅打包态启用
     }
 
     /**
@@ -41,7 +55,10 @@ public class PddKeepAliveService {
         initialDelayString = "${app.pdd.keepalive.initial-delay-ms:1800000}"
     )
     public void keepAlive() {
-        if (!enabled) return;
+        if (!enabled()) {
+            log.info("[保活] 源码态(开发机)不启用，跳过；需强开配 app.pdd.keepalive.enabled=true");
+            return;
+        }
         try {
             var stores = storeService.loadStores();
             if (stores.isEmpty()) {

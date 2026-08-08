@@ -96,10 +96,11 @@ public final class PromptLab {
     private static void usage() {
         System.out.println("""
                 离线 prompt 台。用法：
-                  --cat  <品类>        main/detail 必填（kaipin 不需要）。可传全路径或裸叶子「锅盖架」
+                  --cat  <品类>        main/detail/sku 必填（kaipin 不需要）。可传全路径或裸叶子「锅盖架」
                   --sku  <主件名>      可选。用于构图库挑子组(如含"吸盘"→吸盘组)、卖点候选过滤
-                  --kind main|detail|kaipin
-                                       默认 main。detail=详情图；kaipin=开品设计提案图
+                  --kind main|detail|kaipin|sku
+                                       默认 main。detail=详情图；kaipin=开品设计提案图；
+                                       sku=SKU 架类通用图(R3，仅支持架类品类，需 shelf-prompts.json 命中)
                   开品(--kind kaipin)专用：
                   --tag  <贴纸标签>    迪士尼标签名（走 IP 融合那套主体锁）
                   --refB               表示有产品B参考图（走"两款碰撞"那套；与 --tag 同给=3张输入）
@@ -118,6 +119,8 @@ public final class PromptLab {
                                        new(默认)=当前代码 / old=还原成围栏前的裸注入 /
                                        both=同一构图同时出 old 与 new 两张，**A/B 应当用这个**——
                                        分两次跑会各自抽到不同构图条目和不同卖点，比出来的差异不是围栏造成的
+                                       （--kind sku 时 old 指去掉 08.06 加的「左右对称/逐个点数/功能小图/
+                                       工业级硬边质感」四句，见 08.07 反作用排查）
                 单次 --gen 出图总数最多 %d 张（both 时 = --n × 2）。""".formatted(MAX_GEN_PER_RUN));
     }
 
@@ -152,8 +155,9 @@ public final class PromptLab {
             case "main"   -> buildMainPrompts(args, templateService);
             case "detail" -> buildDetailPrompts(args);
             case "kaipin" -> buildKaipinPrompts(args);
+            case "sku"    -> buildSkuPrompts(args, templateService);
             default -> throw new IllegalArgumentException(
-                    "--kind 只支持 main / detail / kaipin（SKU 图走生产日志，见类注释）");
+                    "--kind 只支持 main / detail / kaipin / sku");
         };
 
         if (!args.gen()) {
@@ -240,6 +244,107 @@ public final class PromptLab {
             libSegs.add(base);
         }
         return out;
+    }
+
+    // ── SKU 架类通用(R3)：反射调生产的 ImageGenService.buildShelfSkuPrompt ─────────
+
+    /**
+     * 08.07 新增：补上"SKU 路径离线验不了"这个长期缺口（见类头 08.06 注释里那句），
+     * 直接反射调 08.07 从 {@code generateSkuImage} 里抽出的 {@code buildShelfSkuPrompt} 纯函数，
+     * 不重写任何组装逻辑。
+     *
+     * <p>固定 {@code hasRef=false}（不传主图背景参考）：这样 {@code mainImgBgHint}/
+     * {@code occlusionRefHint}/{@code refIsOtherModelGuard} 三处按生产同逻辑自然为空，
+     * A/B 时唯一的差异就是被测的那四句结构约束，不会混入"是否带主图参考"这另一个变量。
+     */
+    private static List<String> buildSkuPrompts(Args args, PromptTemplateService templateService) throws Exception {
+        // 不出图时允许不传 --white，buildShelfSkuPrompt 只把它当 File 存进 refs，不读内容。
+        File whiteBgRef = args.whitePath() != null ? new File(args.whitePath()) : new File("__promptlab_placeholder__");
+        String colorOnly = colorOfSku(args.skuHint());
+        String leaf = args.category().contains(">")
+                ? args.category().substring(args.category().lastIndexOf('>') + 1).trim() : args.category().trim();
+
+        System.out.printf("%n[ROUTE ] sku(R3 架类通用) / leaf=%s / skuHint=%s%n", leaf, args.skuHint());
+
+        Object imageGenService = newImageGenService(templateService);
+        Method build = ImageGenService.class.getDeclaredMethod("buildShelfSkuPrompt",
+                String.class, String.class, boolean.class, File.class, boolean.class, File.class, String.class, String.class);
+        build.setAccessible(true);
+
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < args.n(); i++) {
+            Object result = build.invoke(imageGenService, leaf, args.skuHint(), true, whiteBgRef,
+                    false, null, null, colorOnly);
+            // ShelfSkuPromptResult 是包私有 record：即便 prompt() 访问器方法本身是 public，
+            // 跨包反射调用仍需 setAccessible——类不可见会让方法一起变得不可调用。
+            Method promptAccessor = result.getClass().getMethod("prompt");
+            promptAccessor.setAccessible(true);
+            String prompt = (String) promptAccessor.invoke(result);
+
+            // variant=both 时**不在这里**分叉：old 侧由 runGen 用 toOldVariantSku 从这同一串派生，
+            // 保证两边同一次 shelfPick 抽到的构图条目——分两次跑会各自随机抽到不同条目，
+            // 比出来的差异就不是这四句造成的（同主图路径 both 的道理，见 buildMainPrompts 注释）。
+            if ("old".equals(args.variant())) prompt = toOldVariantSku(prompt);
+
+            System.out.printf("%n[第 %d/%d 张]%n", i + 1, args.n());
+            dumpSku(prompt);
+            out.add(prompt);
+            libSegs.add("");   // SKU 路径不走主图那套围栏机制，both 变体由 runGen 里的 kind 分支单独处理
+        }
+        return out;
+    }
+
+    /** SKU 结构约束 A/B 的 old 侧：去掉 08.06 加进【第一优先】段的四句结构落点（08.07 反作用排查）。 */
+    private static final String SKU_STRUCT_CLAUSES_MARK_START = "这条铁律有三个最易失守的落点，逐条执行：";
+    private static final String SKU_STRUCT_CLAUSES_MARK_END = "接水盘尺寸要与架体匹配、不得过大过小。";
+
+    private static String toOldVariantSku(String prompt) {
+        int start = prompt.indexOf(SKU_STRUCT_CLAUSES_MARK_START);
+        if (start < 0) {
+            throw new IllegalStateException("--variant old 失败：prompt 里找不到起始标记「"
+                    + SKU_STRUCT_CLAUSES_MARK_START + "」。可能模板已改，需同步更新本方法。");
+        }
+        int end = prompt.indexOf(SKU_STRUCT_CLAUSES_MARK_END, start);
+        if (end < 0) {
+            throw new IllegalStateException("--variant old 失败：找不到结束标记「"
+                    + SKU_STRUCT_CLAUSES_MARK_END + "」。可能模板已改，需同步更新本方法。");
+        }
+        end += SKU_STRUCT_CLAUSES_MARK_END.length();
+        String before = prompt.substring(0, start);
+        String after = prompt.substring(end);
+        // 去掉这四句后，前面留下的换行/空行一并清掉，避免 old 侧多出空段。
+        return (before.stripTrailing() + "\n" + after.stripLeading()).replaceAll("\n{3,}", "\n\n");
+    }
+
+    /** 反射调 ImageGenService 里 package-private 的 colorOf(String)。 */
+    private static String colorOfSku(String skuName) throws Exception {
+        Method m = ImageGenService.class.getDeclaredMethod("colorOf", String.class);
+        m.setAccessible(true);
+        return (String) m.invoke(null, skuName);
+    }
+
+    /** 无 Spring 容器直接 new ImageGenService，依赖全传够用的最小实例。 */
+    private static Object newImageGenService(PromptTemplateService templateService) throws Exception {
+        Constructor<?> c = ImageGenService.class.getDeclaredConstructor(
+                LyImageProperties.class, PromptTemplateService.class,
+                com.gofu.cloud.service.lyimage.AiImageClient.class, com.gofu.cloud.service.lyimage.ShowerCompositor.class);
+        c.setAccessible(true);
+        LyImageProperties ly = new LyImageProperties();
+        ly.getPaths().setUserDataDir(".");
+        com.gofu.cloud.service.lyimage.AiImageClient aiClient =
+                new com.gofu.cloud.service.lyimage.AiImageClient(ly);
+        com.gofu.cloud.service.lyimage.ShowerCompositor compositor =
+                new com.gofu.cloud.service.lyimage.ShowerCompositor(ly);
+        return c.newInstance(ly, templateService, aiClient, compositor);
+    }
+
+    private static void dumpSku(String prompt) {
+        System.out.printf("[PROMPT 共 %d 字]%n", prompt.length());
+        boolean hasClauses = prompt.contains(SKU_STRUCT_CLAUSES_MARK_START);
+        System.out.printf("  %s 「左右对称/逐个点数/功能小图/工业级硬边质感」四句%n",
+                hasClauses ? "○ 含" : "⚠ 不含（old 变体）");
+        System.out.println("  ── 全文 ──");
+        System.out.println(indent(prompt));
     }
 
     // ── 详情图：反射调生产的 buildDetailPrompt ──────────────────────────────
@@ -468,12 +573,18 @@ public final class PromptLab {
 
         // 一张构图 → 一到两个出图任务。both 时 old 侧由同一串 new prompt 文本变换而来，
         // 保证两边**同构图条目、同卖点候选**，唯一差异就是围栏——否则比的不是围栏而是运气。
+        // --kind sku 走 toOldVariantSku（去掉四句结构落点），不套主图那套围栏/反穿模逻辑
+        // ——generateSkuImage 的 R3 路径本来就不调 enforceNoIntersectionPrompt。
+        boolean isSkuKind = "sku".equals(args.kind());
         record Shot(int planIdx, String variant, String prompt) {}
         List<Shot> queue = new ArrayList<>();
         for (int i = 0; i < prompts.size(); i++) {
             if ("both".equals(args.variant())) {
                 queue.add(new Shot(i, "new", prompts.get(i)));
-                queue.add(new Shot(i, "old", enforceNoIntersection(toOldVariant(prompts.get(i), libSegs.get(i)))));
+                String old = isSkuKind
+                        ? toOldVariantSku(prompts.get(i))
+                        : enforceNoIntersection(toOldVariant(prompts.get(i), libSegs.get(i)));
+                queue.add(new Shot(i, "old", old));
             } else {
                 queue.add(new Shot(i, args.variant(), prompts.get(i)));
             }

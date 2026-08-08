@@ -28,8 +28,9 @@ public class ProductReplaceController {
     }
 
     /**
-     * 启动抽卡。入参 {@code { folderName, white:[{name,b64,ext}], refs:[{name,b64,ext}], count?=100 }}。
-     * white=产品白底图(要替换进去的主体)；refs=N 张构图参考图(被替换)。异步，返回 replaceId 轮询 /progress。
+     * 启动抽卡。入参 {@code { folderName, white:[{name,b64,ext}], refs:[{name,b64,ext}], detail?:[{name,b64,ext}], count?=100 }}。
+     * white=产品白底图(要替换进去的主体)；refs=N 张构图参考图(被替换)；detail=可选详情图参考(有则直接用,不走AI详情图生成)。
+     * 异步，返回 replaceId 轮询 /progress。
      */
     @PostMapping("/start")
     public ResponseEntity<?> start(@RequestBody Map<String, Object> body) {
@@ -37,11 +38,12 @@ public class ProductReplaceController {
         if (folderName.isBlank()) return ResponseEntity.badRequest().body(Map.of("error", "folderName 不能为空"));
         List<StyleImportService.UpImg> white = toUpImgs(body.get("white"));
         List<StyleImportService.UpImg> refs = toUpImgs(body.get("refs"));
+        List<StyleImportService.UpImg> detail = toUpImgs(body.get("detail"));
         if (white.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "缺产品白底图(white)"));
         if (refs.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "缺构图参考图(refs，至少 1 张)"));
         int count = body.get("count") instanceof Number n ? Math.max(1, n.intValue()) : 100;
         String replaceId = java.util.UUID.randomUUID().toString();
-        service.startAsync(replaceId, folderName, white, refs, count);
+        service.startAsync(replaceId, folderName, white, refs, detail, count);
         return ResponseEntity.ok(Map.of("replaceId", replaceId));
     }
 

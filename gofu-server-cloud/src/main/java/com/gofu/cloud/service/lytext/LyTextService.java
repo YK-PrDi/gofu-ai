@@ -337,32 +337,66 @@ public class LyTextService {
         if (result != null) {
             List<String> realMainCodes = new ArrayList<>();
             List<String> realAllCodes = new ArrayList<>();
+            Map<String, String> codeNames = new LinkedHashMap<>();   // itemCode→ERP名称,校正时核对规格用
             for (Map<String, Object> s : skus) {
                 String c = String.valueOf(s.getOrDefault("itemCode", "")).trim();
                 if (c.isEmpty()) continue;
                 realAllCodes.add(c);
+                codeNames.put(c, String.valueOf(s.getOrDefault("name", "")));
                 if (!"accessory".equals(String.valueOf(s.getOrDefault("role", "main")))
                         && !"batch".equals(String.valueOf(s.getOrDefault("role", "main")))) realMainCodes.add(c);
             }
             result.put("__mainCodes", realMainCodes);
             result.put("__allCodes", realAllCodes);
+            result.put("__codeNames", codeNames);
         }
         return result;
     }
 
     /**
      * 把 LLM 回传的编码校正回权威真码：完全相等直接用；否则找"真码以 LLM 码为前缀"或"LLM 码以真码为前缀"
-     * 的唯一匹配(应对 LLM 截断/补尾);仍无唯一匹配则原样返回(不瞎改)。
+     * 的候选(应对 LLM 截断/补尾)。<b>M20 修</b>：唯一前缀候选原来无条件接受，但同款不同规格的编码常互为
+     * 前缀(如 GF-099-灰/GF-099-白截断后都能唯一前缀命中对方)，会把"灰色"行的编码错纠正成"白色"款的编码
+     * ——规格文字对，编码却指向别的款。现用 {@code codeNames} 核对候选码的 ERP 名称是否跟 {@code expectedSpec}
+     * 吻合：吻合才接受；不吻合宁可不改。{@code codeNames}/{@code expectedSpec} 为空(如配件校正，没有可比的
+     * specName)时退化为原有行为，不引入新臆测。多候选时新增"按规格筛出唯一"这一步，筛不出仍不瞎改。
      */
-    private static String correctCode(String llmCode, List<String> realCodes) {
+    private static String correctCode(String llmCode, List<String> realCodes,
+                                       Map<String, String> codeNames, String expectedSpec) {
         if (llmCode == null) return "";
         String c = llmCode.trim();
         if (realCodes == null || realCodes.isEmpty()) return c;
         if (realCodes.contains(c)) return c;                    // 精确命中
         List<String> pref = new ArrayList<>();
         for (String r : realCodes) if (r.startsWith(c) || c.startsWith(r)) pref.add(r);
-        if (pref.size() == 1) return pref.get(0);               // 唯一前缀匹配→校正
+        if (pref.size() == 1) {
+            String cand = pref.get(0);
+            if (codeNames == null || expectedSpec == null || expectedSpec.isBlank()
+                    || nameMatchesSpec(codeNames.get(cand), expectedSpec)) return cand;   // 唯一前缀匹配→校正
+            log.warn("[SKU编码校正] 唯一前缀候选「{}」名称与规格「{}」不符,拒绝校正,保留原码「{}」", cand, expectedSpec, c);
+            return c;
+        }
+        if (pref.size() > 1 && codeNames != null && expectedSpec != null && !expectedSpec.isBlank()) {
+            List<String> byName = new ArrayList<>();
+            for (String cand : pref) if (nameMatchesSpec(codeNames.get(cand), expectedSpec)) byName.add(cand);
+            if (byName.size() == 1) return byName.get(0);       // 多候选按规格名称筛出唯一→校正
+        }
         return c;                                               // 多义/无匹配:不瞎改,保留原值
+    }
+
+    /** erpName/specName 任一空则视为无法判断(放行,不影响没有规格上下文的场景)；否则判 specName 里 2~4 字连续子串是否出现在 erpName 里(容忍措辞差异)。 */
+    private static boolean nameMatchesSpec(String erpName, String specName) {
+        if (erpName == null || erpName.isBlank() || specName == null || specName.isBlank()) return true;
+        String a = erpName.replaceAll("[\\s\\-_]", "");
+        String b = specName.replaceAll("[\\s\\-_]", "");
+        if (a.isEmpty() || b.isEmpty()) return true;
+        int maxLen = Math.min(4, b.length());
+        for (int len = maxLen; len >= Math.min(2, b.length()); len--) {
+            for (int i = 0; i + len <= b.length(); i++) {
+                if (a.contains(b.substring(i, i + len))) return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -387,6 +421,8 @@ public class LyTextService {
                 ? (List<String>) llmResult.get("__mainCodes") : List.of();
         List<String> realAllCodes = llmResult.get("__allCodes") instanceof List
                 ? (List<String>) llmResult.get("__allCodes") : List.of();
+        Map<String, String> codeNames = llmResult.get("__codeNames") instanceof Map
+                ? (Map<String, String>) llmResult.get("__codeNames") : Map.of();
 
         for (Object po : (List<Object>) rawPlans) {
             if (!(po instanceof Map)) continue;
@@ -403,12 +439,12 @@ public class LyTextService {
 
             for (Map<String, Object> main : mainItems) {
                 String rawCode = String.valueOf(main.getOrDefault("itemCode", ""));
-                String mainCode = correctCode(rawCode, realMainCodes);   // 校正回权威真码
+                String mainSpec = String.valueOf(main.getOrDefault("specName", ""));
+                String mainCode = correctCode(rawCode, realMainCodes, codeNames, mainSpec);   // 校正回权威真码(按规格核对)
                 if (!mainCode.equals(rawCode.trim()))
                     log.info("[SKU编码校正] LLM 回传「{}」→ 真码「{}」", rawCode, mainCode);
-                String mainSpec = String.valueOf(main.getOrDefault("specName", ""));
                 for (Map<String, Object> model : models) {
-                    plan.getItems().add(buildItem(mainCode, mainSpec, model, realAllCodes));
+                    plan.getItems().add(buildItem(mainCode, mainSpec, model, realAllCodes, codeNames));
                 }
             }
             out.add(plan);
@@ -418,7 +454,8 @@ public class LyTextService {
 
     /** 组合一个 SKU 条目：主件 × 单个型号。itemCode 拼 `主件码+配件码*N`，accParts 结构化。 */
     @SuppressWarnings("unchecked")
-    private SkuItem buildItem(String mainCode, String mainSpec, Map<String, Object> model, List<String> realAllCodes) {
+    private SkuItem buildItem(String mainCode, String mainSpec, Map<String, Object> model, List<String> realAllCodes,
+                              Map<String, String> codeNames) {
         String modelSpec = String.valueOf(model.getOrDefault("specName", ""));
         List<Map<String, Object>> comps = asMapList(model.get("components"));
 
@@ -435,7 +472,8 @@ public class LyTextService {
 
         StringBuilder code = new StringBuilder(mainCode);
         for (Map<String, Object> c : comps) {
-            String ccode = correctCode(String.valueOf(c.getOrDefault("itemCode", "")), realAllCodes);  // 配件码也校正回真码
+            // 配件无可比的 specName，expectedSpec 传 null → 退化为原有行为，不引入新臆测
+            String ccode = correctCode(String.valueOf(c.getOrDefault("itemCode", "")), realAllCodes, codeNames, null);
             if (ccode.isBlank()) continue;
             int qty = c.get("qty") instanceof Number n ? n.intValue() : 1;
             code.append("+").append(ccode).append("*").append(qty);
