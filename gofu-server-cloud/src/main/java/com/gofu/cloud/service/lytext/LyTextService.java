@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * LY 文本 AI 能力（标题生成 + SKU 规划）。自 LY-Automation ListingService 迁入云端（M5a，ADR-002 延伸：AI 算力归云端）。
@@ -73,8 +74,25 @@ public class LyTextService {
         + "绝对禁止臆造配件、更禁止套用花洒配件(软管/滤芯/喷头等本品类没有的东西)**\n"
         + "- 每个 specName 控制在 6-15 字；绝不要把\"包装袋\"\"好评卡\"\"胶纸\"等包材写进任何 specName\n";
 
+    /** 挂钩类专属追加提示：挂钩类不做多件装、不同尺寸不合并型号(M21，架类通用规范里"数量档位测试款"不适用于挂钩)。 */
+    private static final String HOOK_NO_MULTIPACK_HINT =
+        "\n【挂钩类专属·硬性规则】本品类是挂钩类：**只做单件装，绝对不要生成任何多件装型号**"
+        + "(不要\"两件装\"\"三件装\"，不要 mainQty>1)；**不同尺寸(如30/40/50cm)是不同的主件，"
+        + "型号维度绝不能把它们合并或混在一起**，每个尺寸各自独立按单件卖。\n";
+
     /** 花洒专属配件关键词：非花洒品类喂 LLM 前从配件/批量件清单剔除，防误配进成本。 */
     private static final String[] SHOWER_ONLY_ACC = {"软管", "水管", "滤芯", "喷头", "手喷", "花洒", "增压"};
+
+    /**
+     * M21：挂钩类品类判定（区别于其它架类叶子）。含"挂钩"但不含其它架类叶子词才算挂钩类——
+     * 避免跟锅盖架/置物架等共享"架类"字符串规则冲突(挂钩类的 mainQty/混尺寸约束与它们不同)。
+     */
+    static boolean isHookCategory(String category) {
+        if (category == null) return false;
+        if (!category.contains("挂钩")) return false;
+        return !category.contains("锅盖架") && !category.contains("置物架") && !category.contains("刀架")
+                && !category.contains("收纳架") && !category.contains("沥水");
+    }
 
     /** 逐行剔除含花洒专属配件关键词的清单行（保留其余行原样，含末尾换行）。 */
     private static String stripShowerOnlyAcc(String lines) {
@@ -280,7 +298,8 @@ public class LyTextService {
         // 07.08修：命名规范按品类分支。花洒用增压/软管/滤芯那套；架类/通用禁止臆造层数档位
         // （架类主件本身带层数=一层/二层/三层，型号名再编"单层款/三层款"会与主件冲突→款式对不上）。
         boolean isShower = category != null && (category.contains("花洒") || category.contains("淋浴"));
-        String namingSpec = isShower ? SHOWER_NAMING_SPEC : GENERIC_NAMING_SPEC;
+        boolean isHook = isHookCategory(category);   // M21：挂钩类禁止多件装/混尺寸，专属追加提示
+        String namingSpec = isShower ? SHOWER_NAMING_SPEC : (GENERIC_NAMING_SPEC + (isHook ? HOOK_NO_MULTIPACK_HINT : ""));
 
         // M19：非花洒品类误配花洒配件根治——从喂给 LLM 的配件/批量件清单里剔除花洒专属配件（软管/滤芯/喷头/手喷/花洒）。
         // 根因：ERP 单品池或规则可能混入花洒配件，LLM 会把它们配到锅盖架/挂钩等架类型号上，
@@ -321,7 +340,9 @@ public class LyTextService {
             + "- 精简款：3-4个型号，主推单品和热门组合\n"
             + "- 全阶梯款：单品→+配件1→+配件2→+全配件，覆盖所有价格带\n"
             + "- 套餐款：突出高配组合（多配件/多滤芯打包），拉高客单价\n"
-            + "- 数量档位测试款：同一主件卖不同【件数】(单件装/两件装/三件装…)，每档用 mainQty 标注件数(1/2/3)、specName 写\"N件装\"，铺多档跑需求数据\n"
+            + "- 数量档位测试款：同一【单个主件自己】卖不同【件数】(单件装/两件装/三件装，最多三件装)，每档用 mainQty 标注件数(1/2/3)、"
+            + "specName 写\"N件装\"；**绝对禁止把两个不同的主件(如二层+三层、30cm+40cm)混进同一个多件装型号**——"
+            + "多件装只能是同一个主件自己重复N份，不是拼别的主件\n"
             + "%s"
             + "【输出格式】严格按JSON，不要其他内容：\n"
             + "{\"plans\":[{\"planName\":\"方案名\",\"description\":\"30字内策略说明\","
@@ -349,6 +370,7 @@ public class LyTextService {
             result.put("__mainCodes", realMainCodes);
             result.put("__allCodes", realAllCodes);
             result.put("__codeNames", codeNames);
+            result.put("__category", category);   // M21：flattenPlans 按品类做跨主件混装拦截 + mainQty clamp
         }
         return result;
     }
@@ -423,6 +445,13 @@ public class LyTextService {
                 ? (List<String>) llmResult.get("__allCodes") : List.of();
         Map<String, String> codeNames = llmResult.get("__codeNames") instanceof Map
                 ? (Map<String, String>) llmResult.get("__codeNames") : Map.of();
+        String category = llmResult.get("__category") instanceof String ? (String) llmResult.get("__category") : "";
+        // M21：主件码集合，components 里出现的编码若落在这个集合里就是跨主件混装(如三层锅盖架码混进二层型号)，
+        // 代码层强制拦截——不依赖 LLM 是否听话(见 buildItem)。
+        Set<String> mainCodeSet = new java.util.HashSet<>(realMainCodes);
+        boolean isShower = category.contains("花洒") || category.contains("淋浴");
+        boolean isHook = isHookCategory(category);
+        int maxMainQty = isHook ? 1 : (isShower ? Integer.MAX_VALUE : 3);   // 挂钩=1；架类(非花洒非挂钩)≤3；花洒不限
 
         for (Object po : (List<Object>) rawPlans) {
             if (!(po instanceof Map)) continue;
@@ -444,7 +473,7 @@ public class LyTextService {
                 if (!mainCode.equals(rawCode.trim()))
                     log.info("[SKU编码校正] LLM 回传「{}」→ 真码「{}」", rawCode, mainCode);
                 for (Map<String, Object> model : models) {
-                    plan.getItems().add(buildItem(mainCode, mainSpec, model, realAllCodes, codeNames));
+                    plan.getItems().add(buildItem(mainCode, mainSpec, model, realAllCodes, codeNames, mainCodeSet, maxMainQty));
                 }
             }
             out.add(plan);
@@ -452,15 +481,24 @@ public class LyTextService {
         return out;
     }
 
-    /** 组合一个 SKU 条目：主件 × 单个型号。itemCode 拼 `主件码+配件码*N`，accParts 结构化。 */
+    /**
+     * 组合一个 SKU 条目：主件 × 单个型号。itemCode 拼 `主件码+配件码*N`，accParts 结构化。
+     * <b>M21</b>：{@code mainCodeSet} 非空时，components 里若出现属于其它主件自己的编码(跨主件混装，
+     * 如"二层锅盖架"型号里混入"三层锅盖架"的码)，直接跳过不计入——不依赖 LLM 是否遵守 prompt 约束。
+     * {@code maxMainQty} 对 mainQty 做品类相关上限 clamp(挂钩类=1，架类≤3，花洒不限)。
+     */
     @SuppressWarnings("unchecked")
     private SkuItem buildItem(String mainCode, String mainSpec, Map<String, Object> model, List<String> realAllCodes,
-                              Map<String, String> codeNames) {
+                              Map<String, String> codeNames, Set<String> mainCodeSet, int maxMainQty) {
         String modelSpec = String.valueOf(model.getOrDefault("specName", ""));
         List<Map<String, Object>> comps = asMapList(model.get("components"));
 
-        // 主件数量（几件装）：LLM 结构化输出的 mainQty 整数，缺省/非法回退 1。
+        // 主件数量（几件装）：LLM 结构化输出的 mainQty 整数，缺省/非法回退 1；按品类 clamp 上限(M21)。
         int mainQty = model.get("mainQty") instanceof Number n ? Math.max(1, n.intValue()) : 1;
+        if (mainQty > maxMainQty) {
+            log.warn("[M21 mainQty clamp] 主件「{}」型号「{}」mainQty={} 超品类上限{}，已clamp", mainCode, modelSpec, mainQty, maxMainQty);
+            mainQty = maxMainQty;
+        }
 
         SkuItem item = new SkuItem();
         item.setName(mainSpec);
@@ -472,9 +510,24 @@ public class LyTextService {
 
         StringBuilder code = new StringBuilder(mainCode);
         for (Map<String, Object> c : comps) {
+            String rawCcode = String.valueOf(c.getOrDefault("itemCode", ""));
             // 配件无可比的 specName，expectedSpec 传 null → 退化为原有行为，不引入新臆测
-            String ccode = correctCode(String.valueOf(c.getOrDefault("itemCode", "")), realAllCodes, codeNames, null);
+            String ccode = correctCode(rawCcode, realAllCodes, codeNames, null);
             if (ccode.isBlank()) continue;
+            // 08.09：幻觉配件拦截。prompt 里的"硬约束：components 只能取自共享配件/批量件清单"
+            // 只是文字约束，代码此前完全没校验——LLM 会凭空编造根本不存在的配件(如"S型挂钩"，
+            // 实测某锅盖架方案里出现，快麦配件库里查无此码)，且这个编造码若跟真码不构成前缀
+            // 关系，correctCode 也校正不动，原样放行。加一道硬校验：校正后仍不在真实配件清单里
+            // → 直接跳过，不计入 accParts/itemCode，打日志留痕方便排查是哪次生成编的。
+            if (realAllCodes != null && !realAllCodes.isEmpty() && !realAllCodes.contains(ccode)) {
+                log.warn("[幻觉配件拦截] 主件「{}」型号「{}」components 里的「{}」(LLM原码「{}」)不在真实配件清单里，已跳过",
+                        mainCode, modelSpec, ccode, rawCcode);
+                continue;
+            }
+            if (mainCodeSet != null && mainCodeSet.contains(ccode) && !ccode.equals(mainCode)) {
+                log.warn("[M21 跨主件混装拦截] 主件「{}」型号「{}」components 里的「{}」是别的主件自己的编码，已跳过", mainCode, modelSpec, ccode);
+                continue;
+            }
             int qty = c.get("qty") instanceof Number n ? n.intValue() : 1;
             code.append("+").append(ccode).append("*").append(qty);
             item.getAccParts().add(new AccPart(ccode, qty));

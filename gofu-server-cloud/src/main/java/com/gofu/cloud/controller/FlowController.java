@@ -49,6 +49,7 @@ public class FlowController {
     private final com.gofu.cloud.service.lyimage.ImageGenService lyImageGen;   // 乐羽成熟 SKU 生图(sticker贴图/基准图)
     private final com.gofu.cloud.service.lyimage.PromptTemplateService templateService;   // 0a：主图构图库(按品类取构图)
     private final DisneyAssetService disneyAssetService;
+    private final com.gofu.cloud.service.CreativeMaterialService creativeMaterialService;   // 开品创意素材库(市调品图随机碰撞)
     private final OkHttpClient http = new OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build();
 
@@ -57,7 +58,8 @@ public class FlowController {
                           AppProperties appProperties,
                           com.gofu.cloud.service.lyimage.ImageGenService lyImageGen,
                           com.gofu.cloud.service.lyimage.PromptTemplateService templateService,
-                          DisneyAssetService disneyAssetService) {
+                          DisneyAssetService disneyAssetService,
+                          com.gofu.cloud.service.CreativeMaterialService creativeMaterialService) {
         this.imageGen = imageGen;
         this.lyTextService = lyTextService;
         this.contextService = contextService;
@@ -66,6 +68,7 @@ public class FlowController {
         this.lyImageGen = lyImageGen;
         this.templateService = templateService;
         this.disneyAssetService = disneyAssetService;
+        this.creativeMaterialService = creativeMaterialService;
     }
 
     /**
@@ -236,27 +239,312 @@ public class FlowController {
     }
 
     /**
-     * 产品替换工作体（抽卡档）：对每张参考图，只替换其中的产品主体为白底产品、构图近似保留，靠模型随机性
-     * 抽多张变体凑满 count 张。两级分配：先按白底图数 W 摊 count（多SKU商品，如二层+三层纸巾架各出一半），
-     * 每张白底各自的份额再按参考图数 N 摊（同 genReplaceMains 原单白底逻辑：base=份额/N，余数摊前几张）。
-     * 结果流式写 ctx.visual.mainImages（与 genAllMains 同款预分配 null 槽 + 逐张 streamMainSlot），前端轮询逐张可见。
-     * refs=[白底产品, 参考图]——两图都进 refImagePaths（GptImageAgent.generateMulti 只用该列表），prompt 明确各自角色。
+     * M21：产品替换·详情图换主体抽卡。与 {@link #replaceMains} 结构一致，唯一区别是落地口是
+     * {@code ctx.visual.detailImages}(不是mainImages)。用户传"详情图参考图"，跟白底图换主体后凑满
+     * count 张，前端轮询逐张可见，人工筛完后调 {@code /api/product-replace/pick-detail} 覆写终稿。
+     * <p>入参/出参形状与 replace-mains 相同：{@code {contextId, refImages, whiteBg?/whiteBgs?, count?=100}}
+     * → {@code {taskId,total,contextId,refCount}}。
      */
-    private void genReplaceMains(ProductContext ctx, List<String> refImages, List<String> whiteBgs, int count, GenerationTask task) {
+    @PostMapping("/replace-details")
+    @SuppressWarnings("unchecked")
+    public ResponseEntity<Map<String, Object>> replaceDetails(@RequestBody Map<String, Object> body) {
+        try {
+            String contextId = (String) body.get("contextId");
+            if (contextId == null || contextId.isBlank())
+                return ResponseEntity.badRequest().body(Map.of("error", "contextId 必填"));
+            ProductContext ctx = contextService.findById(contextId);
+            if (ctx == null) return ResponseEntity.status(404).body(Map.of("error", "context 不存在"));
+
+            List<String> rawRefs = (List<String>) body.getOrDefault("refImages", List.of());
+            List<String> refImages = new ArrayList<>();
+            for (String r : rawRefs) {
+                if (r == null || r.isBlank()) continue;
+                if (r.startsWith("data:")) {
+                    String local = localizeWhite(r);
+                    if (local != null) refImages.add(local);
+                    else log.warn("[产品替换·详情图] 参考图 data URL 本地化失败，已丢弃");
+                } else refImages.add(r);
+            }
+            if (refImages.isEmpty())
+                return ResponseEntity.badRequest().body(Map.of("error", "refImages 必填（至少 1 张详情图参考图）"));
+
+            List<String> whiteBgs = new ArrayList<>();
+            if (body.get("whiteBgs") instanceof List<?> wl) {
+                for (Object o : wl) if (o instanceof String s && !s.isBlank()) whiteBgs.add(s);
+            }
+            if (whiteBgs.isEmpty() && body.get("whiteBg") instanceof String s && !s.isBlank()) whiteBgs.add(s);
+            if (whiteBgs.isEmpty()) {
+                List<String> ws = ctx.getVisual().getWhiteImages();
+                if (ws != null) for (String w : ws) if (w != null && !w.isBlank()) whiteBgs.add(w);
+            }
+            if (whiteBgs.isEmpty())
+                return ResponseEntity.badRequest().body(Map.of("error", "无产品白底图（请传 whiteBg(s) 或先在 context 存白底图）"));
+
+            int count = body.get("count") instanceof Number n ? Math.max(1, n.intValue()) : 100;
+
+            String taskId = "replace-detail-" + System.nanoTime();
+            GenerationTask task = new GenerationTask(taskId, count);
+            task.setStatus("running");
+            flowTasks.put(taskId, task);
+            final List<String> fWhiteBgs = whiteBgs;
+            final int fCount = count;
+            imageGen.getExecutor().submit(() -> {
+                try {
+                    genReplaceDetails(ctx, refImages, fWhiteBgs, fCount, task);
+                    task.setStatus("done");
+                } catch (Exception e) {
+                    log.error("replace-details 异步失败: {}", e.getMessage(), e);
+                    task.addResult(Map.of("message", "产品替换·详情图失败：" + e.getMessage()));
+                    task.setStatus("error");
+                }
+            });
+
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("taskId", taskId);
+            resp.put("total", count);
+            resp.put("contextId", ctx.getId());
+            resp.put("refCount", refImages.size());
+            return ResponseEntity.ok(resp);
+        } catch (Exception e) {
+            log.error("replace-details 编排失败: {}", e.getMessage(), e);
+            return ResponseEntity.internalServerError().body(Map.of("error", "replace-details 失败：" + e.getMessage()));
+        }
+    }
+
+    /**
+     * M21：产品替换·SKU图换主体抽卡。SKU图参考图约定"每规格各一张，文件名/子目录带尺寸标识"，
+     * 故按 sizeKey 分组独立跑抽卡——每组一份白底图(按尺寸从 context.visual.whiteImages 里用
+     * {@link #matchWhiteForItem} 同款规则精确匹配)对该组参考图换主体，候选池写进
+     * {@link GenerationTask} 任务级槛位(不落库，见 {@link #extraSlotSink})。
+     *
+     * <p>入参 {@code {contextId, groups:[{sizeKey, refImages:[...]}], count?=20(每组张数)}}。
+     * 找不到某 sizeKey 对应白底图的分组会被跳过并记入 results(不静默丢弃，前端可见)。
+     * 立即返回 {@code {taskId, total, contextId, groupCount}}，前端轮询 {@code /api/flow/task/{taskId}}
+     * 的 {@code extra} 字段(sizeKey → 候选图key列表)。
+     */
+    @PostMapping("/replace-sku")
+    @SuppressWarnings("unchecked")
+    public ResponseEntity<Map<String, Object>> replaceSku(@RequestBody Map<String, Object> body) {
+        try {
+            String contextId = (String) body.get("contextId");
+            if (contextId == null || contextId.isBlank())
+                return ResponseEntity.badRequest().body(Map.of("error", "contextId 必填"));
+            ProductContext ctx = contextService.findById(contextId);
+            if (ctx == null) return ResponseEntity.status(404).body(Map.of("error", "context 不存在"));
+
+            List<Map<String, Object>> rawGroups = (List<Map<String, Object>>) body.getOrDefault("groups", List.of());
+            if (rawGroups.isEmpty())
+                return ResponseEntity.badRequest().body(Map.of("error", "groups 必填（至少1个尺寸分组）"));
+            int countPerGroup = body.get("count") instanceof Number n ? Math.max(1, n.intValue()) : 20;
+
+            List<String> whiteImages = ctx.getVisual().getWhiteImages();
+            record SkuGroup(String sizeKey, List<String> refImages, String whiteBg) {}
+            List<SkuGroup> groups = new ArrayList<>();
+            List<String> skippedSizes = new ArrayList<>();
+            for (Map<String, Object> g : rawGroups) {
+                String sizeKey = String.valueOf(g.getOrDefault("sizeKey", "")).trim();
+                if (sizeKey.isEmpty()) continue;
+                List<String> rawRefs = (List<String>) g.getOrDefault("refImages", List.of());
+                List<String> refImages = new ArrayList<>();
+                for (String r : rawRefs) {
+                    if (r == null || r.isBlank()) continue;
+                    if (r.startsWith("data:")) {
+                        String local = localizeWhite(r);
+                        if (local != null) refImages.add(local);
+                    } else refImages.add(r);
+                }
+                if (refImages.isEmpty()) { skippedSizes.add(sizeKey + "(无参考图)"); continue; }
+                // 按尺寸精确匹配白底图：复用现有 matchWhiteForItem 的尺寸/编码匹配规则，避免笛卡尔积乱配
+                String whiteBg = matchWhiteForItem(whiteImages, sizeKey, sizeKey);
+                if (whiteBg == null) { skippedSizes.add(sizeKey + "(未匹配到对应白底图)"); continue; }
+                groups.add(new SkuGroup(sizeKey, refImages, whiteBg));
+            }
+            if (groups.isEmpty())
+                return ResponseEntity.badRequest().body(Map.of("error", "所有分组均无法匹配白底图或参考图，跳过原因：" + skippedSizes));
+
+            int total = groups.size() * countPerGroup;
+            String taskId = "replace-sku-" + System.nanoTime();
+            GenerationTask task = new GenerationTask(taskId, total);
+            task.setStatus("running");
+            flowTasks.put(taskId, task);
+            if (!skippedSizes.isEmpty())
+                task.addResult(Map.of("message", "以下尺寸分组已跳过：" + skippedSizes));
+
+            imageGen.getExecutor().submit(() -> {
+                try {
+                    List<java.util.concurrent.CompletableFuture<Void>> groupFutures = new ArrayList<>();
+                    for (SkuGroup g : groups) {
+                        groupFutures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                            try {
+                                genReplaceInto(g.refImages(), List.of(g.whiteBg()), countPerGroup, task,
+                                        extraSlotSink(task, g.sizeKey()), "产品替换·SKU图[" + g.sizeKey() + "]");
+                            } catch (Exception e) {
+                                log.error("[产品替换·SKU图] 分组「{}」失败: {}", g.sizeKey(), e.getMessage(), e);
+                                task.addResult(Map.of("message", "SKU图分组「" + g.sizeKey() + "」失败：" + e.getMessage()));
+                            }
+                        }, imageGen.getExecutor()));
+                    }
+                    java.util.concurrent.CompletableFuture.allOf(groupFutures.toArray(new java.util.concurrent.CompletableFuture[0])).join();
+                    task.setStatus("done");
+                } catch (Exception e) {
+                    log.error("replace-sku 异步失败: {}", e.getMessage(), e);
+                    task.addResult(Map.of("message", "产品替换·SKU图失败：" + e.getMessage()));
+                    task.setStatus("error");
+                }
+            });
+
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("taskId", taskId);
+            resp.put("total", total);
+            resp.put("contextId", ctx.getId());
+            resp.put("groupCount", groups.size());
+            return ResponseEntity.ok(resp);
+        } catch (Exception e) {
+            log.error("replace-sku 编排失败: {}", e.getMessage(), e);
+            return ResponseEntity.internalServerError().body(Map.of("error", "replace-sku 失败：" + e.getMessage()));
+        }
+    }
+
+    // 08.07 三轮定稿：作废范围必须**只针对架体结构**，不能扩到整张参考图。
+    //   一轮（原始）：只说"保留第二张的构图版式 / 把产品换成第一张的 / 自然融入原位置"，
+    //     没有任何结构保真约束 → 出图是两款混血（雪人架白底图 + Jtutm 矩形波浪架竞品图，
+    //     实测"波浪卡槽两端接不上外围圆框""右臂与波浪卡槽熔融成不规则多边形"——波浪卡槽
+    //     来自竞品图那款、雪人架上本来没有，模型是在执行"融入原位置"）。
+    //   二轮（改过头）：补了结构保真，但写成"第二张产品信息一律作废"+罗列一堆禁止照搬
+    //     +"宁可与第二张的产品轮廓不重合" → 模型把参考图**整体**当不可信来源，直接弃用：
+    //     实测抽卡出来全是同一视角同一构图同一背景，**锅盖砧板等被收纳物全消失**，
+    //     等于完全没参考参考图。根因是我把两类内容混在一起否定了——
+    //     "架子上摆了什么物品"属于**场景**，不属于"别款产品的结构"。
+    //   三轮（本版）：按三类内容分别定去向，不再二元地信任/否定整张图：
+    //     · 构图/背景/镜头/光影 → 照搬
+    //     · 被收纳物（锅盖/砧板/勺子等）→ **照搬并必须保留**，只是改为架在本款的对应结构上
+    //     · 架体自身结构（层数/杆件走向/卡槽样式/托盘形状/品牌标识）→ 只有这一类作废
+    //   另删掉"宁可轮廓不重合"那句（它太强，直接鼓励模型脱离参考图），改为
+    //   "结构不迁就轮廓，但位置/占比/朝向仍按第二张"——把脱离范围限定在结构本身。
+    //   本方法拿不到 category（不接品类参数），故结构保真写成通用措辞，
+    //   对齐架类 subjectLock 那套已验证有效的写法（1:1 复刻 + 逐个点数 + 左右对称），不用形容词。
+    //   M21：主图/详情图/SKU图三处换主体抽卡共用同一份 prompt——它本身就是"保留场景，换主体"的通用语义，
+    //   跟最终产物是主图/详情图/SKU图无关，故抽成共享常量供 genReplaceInto 统一使用。
+    //   08.10 补一条「固定件贴合」：挂钩类实测抽卡出现吸盘与墙面/连接臂之间悬空断层（有缝隙、
+    //   阴影不连续），原因是三轮定稿只管了"结构 1:1 复刻"和"构图/背景照搬"，没管两者衔接处——
+    //   吸盘/卡扣/连接臂这类固定件既是第一张的结构（形状数量要照第一张），又要贴合第二张的墙面
+    //   （接触关系要照第二张），是结构与场景的交界，之前两段谁都没提就被模型漏画。
+    private static final String REPLACE_SUBJECT_PROMPT =
+            "参考图共两张：第一张是**本款产品的白底图**，第二张是一张成品场景图（其中的产品是**另一款**，但场景与构图要照它画）。\n"
+            + "【产品本体只看第一张】画面里的产品必须是第一张白底图里的那一个产品本身，"
+            + "外形、结构、层数/格数、部件形状与数量、颜色、材质、比例一律 1:1 复刻第一张："
+            + "成排重复的部件（挂钩/卡位/杆件/分格）对着第一张逐个点数、分毫不差；"
+            + "成对部件左右对称（高度相同、角度镜像、长度一致）；不得改结构、不得增减部件、不得臆造第一张上没有的细节。\n"
+            + "【第二张·除了架体结构以外全部照搬】请完整保留第二张的：构图布局、主体在画面中的位置与占画面比例、"
+            + "镜头角度与俯仰、以及画面里的文字块位置——这些一概不要改。\n"
+            + "【背景必须照第二张·严禁纯白】背景、场景、台面与墙面的材质与颜色、环境道具、光影氛围**全部照第二张原样画**，"
+            + "这是一张**有真实使用场景的成品图**，不是白底图。**严禁**把背景画成纯白、纯色、渐变或影棚无缝底，"
+            + "也不要另换成别的场景——第一张只提供产品本体，它的白色背景与本次背景无关、不要当成目标底色。\n"
+            + "**尤其是架子上摆放的锅盖、砧板、勺子等被收纳物，以及场景里的其它道具，必须照第二张原样保留**"
+            + "（数量、种类、颜色、摆放手法、在画面中的位置都跟着第二张），只是它们现在改为架在**本款产品**的对应卡位/层板/接水盘上，"
+            + "接触与遮挡关系按本款产品的真实结构来画。**不要把它们删掉、也不要减少数量**——空架子不是本次要的结果。\n"
+            + "【唯一不可照搬的：第二张那款架子自己的结构】它的层数、杆件走向、卡槽样式、托盘形状、品牌标识与本次无关，"
+            + "本款该是什么结构就画什么结构、不迁就它的轮廓；但本款的位置、占画面比例、朝向仍按第二张摆。"
+            + "结构上与第一张冲突时，无条件以第一张为准。\n"
+            + "【固定件必须贴合、严禁悬空】吸盘、卡扣、挂钩背板、连接臂等用于固定/连接墙面或台面的部件，"
+            + "必须与墙面/台面/背板完全贴合接触，紧贴处不得留缝隙、不得出现断层或悬空；"
+            + "接触面要画出真实的压贴阴影，阴影必须与固定件的边缘连续衔接，不能中断或错位。";
+
+    /**
+     * M21：换主体抽卡产物的落地口——主图/详情图写 ctx.visual 对应字段(覆盖模式)，SKU图写
+     * GenerationTask 任务级候选池(不落库)。三种目标共用同一套两级分配+并发生图逻辑(genReplaceInto)，
+     * 只是"结果写哪去"不同，故抽成接口而不是三份几乎相同的方法。
+     */
+    private interface ReplaceSink {
+        /** 预分配 count 个 null 槽(候选池初始化)。 */
+        void initSlots(int count);
+        /** 第 idx 张生成完成，写入槛位(前端逐张可见)。 */
+        void writeSlot(int idx, String key);
+        /** 收尾：compact 掉未出的槛位，返回最终成功张数。 */
+        int finishAndCount();
+    }
+
+    private ReplaceSink mainImagesSink(ProductContext ctx) {
+        return new ReplaceSink() {
+            public void initSlots(int count) {
+                synchronized (ctx) {
+                    List<String> mi = ctx.getVisual().getMainImages();
+                    mi.clear();
+                    for (int i = 0; i < count; i++) mi.add(null);
+                }
+                contextService.save(ctx);
+            }
+            public void writeSlot(int idx, String key) { streamMainSlot(ctx, idx, key); }
+            public int finishAndCount() {
+                int okCount;
+                synchronized (ctx) {
+                    List<String> mi = ctx.getVisual().getMainImages();
+                    mi.removeIf(java.util.Objects::isNull);
+                    okCount = mi.size();
+                }
+                contextService.save(ctx);
+                return okCount;
+            }
+        };
+    }
+
+    private ReplaceSink detailImagesSink(ProductContext ctx) {
+        return new ReplaceSink() {
+            public void initSlots(int count) {
+                synchronized (ctx) {
+                    List<String> di = ctx.getVisual().getDetailImages();
+                    di.clear();
+                    for (int i = 0; i < count; i++) di.add(null);
+                }
+                contextService.save(ctx);
+            }
+            public void writeSlot(int idx, String key) { streamDetailSlot(ctx, idx, key); }
+            public int finishAndCount() {
+                int okCount;
+                synchronized (ctx) {
+                    List<String> di = ctx.getVisual().getDetailImages();
+                    di.removeIf(java.util.Objects::isNull);
+                    okCount = di.size();
+                }
+                contextService.save(ctx);
+                return okCount;
+            }
+        };
+    }
+
+    /** M21：SKU图候选池不落库——只写 GenerationTask 任务级槛位，任务过期自然丢弃。 */
+    private ReplaceSink extraSlotSink(GenerationTask task, String sizeKey) {
+        return new ReplaceSink() {
+            public void initSlots(int count) { task.initExtraSlot(sizeKey, count); }
+            public void writeSlot(int idx, String key) { task.setExtraSlot(sizeKey, idx, key); }
+            public int finishAndCount() { return task.countExtraSlotFilled(sizeKey); }
+        };
+    }
+
+    /**
+     * 换主体抽卡工作体（抽卡档，M21 从 genReplaceMains 抽出共享逻辑）：对每张参考图，只替换其中的产品
+     * 主体为白底产品、构图近似保留，靠模型随机性抽多张变体凑满 count 张。两级分配：先按白底图数 W 摊
+     * count（多SKU商品，如二层+三层纸巾架各出一半），每张白底各自的份额再按参考图数 N 摊
+     * （base=份额/N，余数摊前几张）。结果流式写入 {@code sink}（前端轮询逐张可见）。
+     * refs=[白底产品, 参考图]——两图都进 refImagePaths（GptImageAgent.generateMulti 只用该列表）。
+     * @param logTag 日志/失败消息前缀(主图/详情图/SKU图区分)
+     */
+    private void genReplaceInto(List<String> refImages, List<String> whiteBgs, int count, GenerationTask task,
+                                ReplaceSink sink, String logTag) {
         List<String> localWhites = new ArrayList<>();
         for (String w : whiteBgs) {
             String lw = localizeWhite(w);
             if (lw != null) localWhites.add(lw);
-            else log.warn("[产品替换] 白底图本地化失败，跳过: {}", w);
+            else log.warn("[{}] 白底图本地化失败，跳过: {}", logTag, w);
         }
-        if (localWhites.isEmpty()) throw new RuntimeException("产品白底图无法本地化");
+        if (localWhites.isEmpty()) throw new RuntimeException(logTag + "：产品白底图无法本地化");
         List<String> localRefs = new ArrayList<>();
         for (String r : refImages) {
             String lr = localizeWhite(r);
             if (lr != null) localRefs.add(lr);
-            else log.warn("[产品替换] 参考图本地化失败，跳过: {}", r);
+            else log.warn("[{}] 参考图本地化失败，跳过: {}", logTag, r);
         }
-        if (localRefs.isEmpty()) throw new RuntimeException("全部参考图无法本地化");
+        if (localRefs.isEmpty()) throw new RuntimeException(logTag + "：全部参考图无法本地化");
         int w = localWhites.size(), n = localRefs.size();
 
         File tmpOut = new File(appProperties.getPaths().getTempOutputDir(), "replace-" + System.nanoTime());
@@ -268,48 +556,8 @@ public class FlowController {
         int[] perWhite = new int[w];
         for (int i = 0; i < w; i++) perWhite[i] = wBase + (i < wExtra ? 1 : 0);
 
-        // 08.07 三轮定稿：作废范围必须**只针对架体结构**，不能扩到整张参考图。
-        //   一轮（原始）：只说"保留第二张的构图版式 / 把产品换成第一张的 / 自然融入原位置"，
-        //     没有任何结构保真约束 → 出图是两款混血（雪人架白底图 + Jtutm 矩形波浪架竞品图，
-        //     实测"波浪卡槽两端接不上外围圆框""右臂与波浪卡槽熔融成不规则多边形"——波浪卡槽
-        //     来自竞品图那款、雪人架上本来没有，模型是在执行"融入原位置"）。
-        //   二轮（改过头）：补了结构保真，但写成"第二张产品信息一律作废"+罗列一堆禁止照搬
-        //     +"宁可与第二张的产品轮廓不重合" → 模型把参考图**整体**当不可信来源，直接弃用：
-        //     实测抽卡出来全是同一视角同一构图同一背景，**锅盖砧板等被收纳物全消失**，
-        //     等于完全没参考参考图。根因是我把两类内容混在一起否定了——
-        //     "架子上摆了什么物品"属于**场景**，不属于"别款产品的结构"。
-        //   三轮（本版）：按三类内容分别定去向，不再二元地信任/否定整张图：
-        //     · 构图/背景/镜头/光影 → 照搬
-        //     · 被收纳物（锅盖/砧板/勺子等）→ **照搬并必须保留**，只是改为架在本款的对应结构上
-        //     · 架体自身结构（层数/杆件走向/卡槽样式/托盘形状/品牌标识）→ 只有这一类作废
-        //   另删掉"宁可轮廓不重合"那句（它太强，直接鼓励模型脱离参考图），改为
-        //   "结构不迁就轮廓，但位置/占比/朝向仍按第二张"——把脱离范围限定在结构本身。
-        //   本方法拿不到 category（不接品类参数），故结构保真写成通用措辞，
-        //   对齐架类 subjectLock 那套已验证有效的写法（1:1 复刻 + 逐个点数 + 左右对称），不用形容词。
-        String prompt = "参考图共两张：第一张是**本款产品的白底图**，第二张是一张成品场景图（其中的产品是**另一款**，但场景与构图要照它画）。\n"
-                + "【产品本体只看第一张】画面里的产品必须是第一张白底图里的那一个产品本身，"
-                + "外形、结构、层数/格数、部件形状与数量、颜色、材质、比例一律 1:1 复刻第一张："
-                + "成排重复的部件（挂钩/卡位/杆件/分格）对着第一张逐个点数、分毫不差；"
-                + "成对部件左右对称（高度相同、角度镜像、长度一致）；不得改结构、不得增减部件、不得臆造第一张上没有的细节。\n"
-                + "【第二张·除了架体结构以外全部照搬】请完整保留第二张的：构图布局、主体在画面中的位置与占画面比例、"
-                + "镜头角度与俯仰、以及画面里的文字块位置——这些一概不要改。\n"
-                + "【背景必须照第二张·严禁纯白】背景、场景、台面与墙面的材质与颜色、环境道具、光影氛围**全部照第二张原样画**，"
-                + "这是一张**有真实使用场景的成品图**，不是白底图。**严禁**把背景画成纯白、纯色、渐变或影棚无缝底，"
-                + "也不要另换成别的场景——第一张只提供产品本体，它的白色背景与本次背景无关、不要当成目标底色。\n"
-                + "**尤其是架子上摆放的锅盖、砧板、勺子等被收纳物，以及场景里的其它道具，必须照第二张原样保留**"
-                + "（数量、种类、颜色、摆放手法、在画面中的位置都跟着第二张），只是它们现在改为架在**本款产品**的对应卡位/层板/接水盘上，"
-                + "接触与遮挡关系按本款产品的真实结构来画。**不要把它们删掉、也不要减少数量**——空架子不是本次要的结果。\n"
-                + "【唯一不可照搬的：第二张那款架子自己的结构】它的层数、杆件走向、卡槽样式、托盘形状、品牌标识与本次无关，"
-                + "本款该是什么结构就画什么结构、不迁就它的轮廓；但本款的位置、占画面比例、朝向仍按第二张摆。"
-                + "结构上与第一张冲突时，无条件以第一张为准。";
-
-        // 预分配 count 个 null 槽，逐张完成即写（前端逐张可见），末尾 compact 掉未出的
-        synchronized (ctx) {
-            List<String> mi = ctx.getVisual().getMainImages();
-            mi.clear();
-            for (int i = 0; i < count; i++) mi.add(null);
-        }
-        contextService.save(ctx);
+        // 预分配 count 个 null 槛，逐张完成即写（前端逐张可见），末尾 compact 掉未出的
+        sink.initSlots(count);
 
         String[] keys = new String[count];
         List<java.util.concurrent.CompletableFuture<Void>> futures = new ArrayList<>();
@@ -330,20 +578,20 @@ public class FlowController {
                             GEN_CONC.acquire();
                             try {
                                 if (task.isCancelled()) return;
-                                task.setCurrentProduct("产品替换 " + (idx + 1) + "/" + count);
+                                task.setCurrentProduct(logTag + " " + (idx + 1) + "/" + count);
                                 String out = new File(tmpOut, "rep-" + idx + ".jpg").getAbsolutePath();
                                 List<String> refs = List.of(white, refLocal);   // [白底产品, 参考图]
-                                if (genWithRetry(prompt, refs, white, out, aspect, 2)) {
+                                if (genWithRetry(REPLACE_SUBJECT_PROMPT, refs, white, out, aspect, 2)) {
                                     keys[idx] = uploadIfCos(out);
-                                    streamMainSlot(ctx, idx, keys[idx]);
+                                    sink.writeSlot(idx, keys[idx]);
                                     task.incrementSuccess();
                                 } else {
-                                    task.addResult(Map.of("message", "第 " + (idx + 1) + " 张替换失败"));
+                                    task.addResult(Map.of("message", logTag + " 第 " + (idx + 1) + " 张替换失败"));
                                 }
                             } finally { GEN_CONC.release(); }
                         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
                         catch (Exception e) {
-                            task.addResult(Map.of("message", "第 " + (idx + 1) + " 张异常: " + e.getMessage()));
+                            task.addResult(Map.of("message", logTag + " 第 " + (idx + 1) + " 张异常: " + e.getMessage()));
                         }
                         finally { task.incrementProgress(); }
                     }, imageGen.getExecutor()));
@@ -352,15 +600,19 @@ public class FlowController {
         }
         java.util.concurrent.CompletableFuture.allOf(futures.toArray(new java.util.concurrent.CompletableFuture[0])).join();
 
-        int okCount;
-        synchronized (ctx) {
-            List<String> mi = ctx.getVisual().getMainImages();
-            mi.removeIf(java.util.Objects::isNull);
-            okCount = mi.size();
-        }
-        contextService.save(ctx);
-        log.info("[产品替换] contextId={} 白底{}张 参考图{}张 目标{}张 → 成功{}张", ctx.getId(), w, n, count, okCount);
-        if (okCount == 0) throw new RuntimeException("产品替换全部失败（共 " + count + " 张，成功 0 张）");
+        int okCount = sink.finishAndCount();
+        log.info("[{}] 白底{}张 参考图{}张 目标{}张 → 成功{}张", logTag, w, n, count, okCount);
+        if (okCount == 0) throw new RuntimeException(logTag + "全部失败（共 " + count + " 张，成功 0 张）");
+    }
+
+    /** 产品替换·主图抽卡（薄封装，落地口是 ctx.visual.mainImages）。 */
+    private void genReplaceMains(ProductContext ctx, List<String> refImages, List<String> whiteBgs, int count, GenerationTask task) {
+        genReplaceInto(refImages, whiteBgs, count, task, mainImagesSink(ctx), "产品替换");
+    }
+
+    /** M21：产品替换·详情图抽卡（薄封装，落地口是 ctx.visual.detailImages）。 */
+    private void genReplaceDetails(ProductContext ctx, List<String> refImages, List<String> whiteBgs, int count, GenerationTask task) {
+        genReplaceInto(refImages, whiteBgs, count, task, detailImagesSink(ctx), "产品替换·详情图");
     }
 
     /**
@@ -385,13 +637,17 @@ public class FlowController {
                 return ResponseEntity.badRequest().body(Map.of("error", "userImageRef 必填"));
 
             // 08.03：tag 不再必填。开品的原始设计是「产品A白底图 + 产品B参考图 碰撞出新产品」，
-            // 迪士尼标签是后加的另一条路。两条至少要有一条，否则没有任何"碰撞对象"。
+            // 迪士尼标签是后加的另一条路。08.08 再加第三条路：创意素材库(开品部门市调品图)随机碰撞——
+            // 本质是给"产品B参考图"换了个来源(随机抽样代替人工单张上传)，与贴纸不冲突，
+            // 但前端只暴露"素材库"和"人工传B图"二选一(选素材库时不再传 refImageRef)。
+            // 三条路至少要有一条，否则没有任何"碰撞对象"。
             String tag = (String) body.get("tag");
-            String refImageRef = (String) body.get("refImageRef");   // 产品B参考图(可选)
+            String refImageRef = (String) body.get("refImageRef");   // 产品B参考图(可选,人工上传)
+            boolean useLibrary = Boolean.TRUE.equals(body.get("useLibrary"));   // 素材库随机碰撞(可选)
             boolean hasTag = tag != null && !tag.isBlank();
             boolean hasRefImg = refImageRef != null && !refImageRef.isBlank();
-            if (!hasTag && !hasRefImg)
-                return ResponseEntity.badRequest().body(Map.of("error", "请选择迪士尼标签，或上传产品B参考图（至少要有一个碰撞参考）"));
+            if (!hasTag && !hasRefImg && !useLibrary)
+                return ResponseEntity.badRequest().body(Map.of("error", "请选择迪士尼标签、上传产品B参考图，或启用创意素材库碰撞（至少要有一个碰撞参考）"));
 
             int count = body.get("count") instanceof Number nu ? Math.min(Math.max(1, nu.intValue()), 100) : 6;
             // 抽样数不再由前端传：自动取 count（sample 内部 LIMIT 会截断到库存量，不足就返回更少）。
@@ -436,19 +692,32 @@ public class FlowController {
                     body.get("designNote") instanceof String rawDn ? rawDn.length() : 0,
                     prompt.length());
 
-            // 1) 有标签才抽素材。抽不到不再 400——降级成"无贴纸"，只要还有产品B就能碰撞；
-            //    两者都没有的情况上面已经拦掉了。
+            // 1) 有标签才抽素材。抽不到不再 400——降级成"无贴纸"，只要还有产品B/素材库就能碰撞；
+            //    三者都没有的情况上面已经拦掉了。
             List<java.util.Map<String, String>> samples = hasTag
                     ? disneyAssetService.sample(tag, n) : List.of();
             String warning = null;
             if (hasTag && samples.isEmpty()) {
-                if (!hasRefImg)
+                if (!hasRefImg && !useLibrary)
                     return ResponseEntity.badRequest().body(Map.of("error", "标签「" + tag + "」下暂无素材，请先导入"));
-                warning = "标签「" + tag + "」下暂无素材，本次只用产品B参考图碰撞";
+                warning = "标签「" + tag + "」下暂无素材，本次只用" + (useLibrary ? "创意素材库" : "产品B参考图") + "碰撞";
                 log.warn("[开品生图] {}", warning);
             }
 
-            // 2) 本地化用户图 / 素材图 / 产品B参考图
+            // 1b) 素材库随机碰撞：抽 count 个，每张生成图轮换一个不同的库素材(与贴纸轮换同一思路)。
+            //     库为空时降级：还有贴纸/产品B就继续，否则 400（三者都无的组合上面已拦，这里是
+            //     "选了素材库但库确实是空的"这种运行时状态，不能想当然认为选了就一定有素材）。
+            List<java.util.Map<String, String>> librarySamples = useLibrary
+                    ? creativeMaterialService.sample(n) : List.of();
+            if (useLibrary && librarySamples.isEmpty()) {
+                if (!hasTag && !hasRefImg)
+                    return ResponseEntity.badRequest().body(Map.of("error", "创意素材库为空，请先上传素材，或改用迪士尼标签/产品B参考图"));
+                String libWarning = "创意素材库为空，本次未使用素材库碰撞";
+                warning = warning == null ? libWarning : warning + "；" + libWarning;
+                log.warn("[开品生图] {}", libWarning);
+            }
+
+            // 2) 本地化用户图 / 素材图 / 产品B参考图 / 素材库图
             String userLocal = localizeWhite(userImageRef);
             if (userLocal == null) return ResponseEntity.badRequest().body(Map.of("error", "用户图片无法本地化"));
 
@@ -456,22 +725,27 @@ public class FlowController {
             if (hasRefImg) {
                 refLocal = localizeWhite(refImageRef);
                 if (refLocal == null) {
-                    if (samples.isEmpty())
+                    if (samples.isEmpty() && librarySamples.isEmpty())
                         return ResponseEntity.badRequest().body(Map.of("error", "产品B参考图无法本地化"));
-                    warning = "产品B参考图无法本地化，本次只用迪士尼素材";
+                    warning = "产品B参考图无法本地化，本次只用" + (!samples.isEmpty() ? "迪士尼素材" : "创意素材库");
                     log.warn("[开品生图] {}", warning);
                 }
             }
 
-            // disneyLocals 只放素材图，不再把 userLocal 混在头部
+            // disneyLocals/libraryLocals 只放各自素材图，不再把 userLocal 混在头部
             // （原来 refLocals=[userLocal, 素材...] 再 subList(1,..) 取素材，一旦素材全 localize 失败就退化成
-            //   [userLocal]，导致给模型传了两张同一张图还不报错。现在两者物理分开，"无贴纸"是正当状态。）
+            //   [userLocal]，导致给模型传了两张同一张图还不报错。现在物理分开，"无贴纸/无素材库"是正当状态。）
             List<String> disneyLocals = new ArrayList<>();
             for (java.util.Map<String, String> s : samples) {
                 String local = localizeWhite(s.get("cosKey"));
                 if (local != null) disneyLocals.add(local);
             }
-            if (disneyLocals.isEmpty() && refLocal == null)
+            List<String> libraryLocals = new ArrayList<>();
+            for (java.util.Map<String, String> s : librarySamples) {
+                String local = localizeWhite(s.get("cosKey"));
+                if (local != null) libraryLocals.add(local);
+            }
+            if (disneyLocals.isEmpty() && refLocal == null && libraryLocals.isEmpty())
                 return ResponseEntity.badRequest().body(Map.of("error", "参考图全部无法本地化，无法生成"));
 
             int total = count;
@@ -481,13 +755,14 @@ public class FlowController {
             flowTasks.put(taskId, task);
 
             final List<String> fDisney = disneyLocals;
+            final List<String> fLibrary = libraryLocals;
             final String fRefLocal = refLocal;
             final String fPrompt = prompt;
             final int fCount = total;
             final String fUserLocal = userLocal;
             imageGen.getExecutor().submit(() -> {
                 try {
-                    genKaipinImages(ctx, fDisney, fUserLocal, fRefLocal, fPrompt, fCount, task);
+                    genKaipinImages(ctx, fDisney, fUserLocal, fRefLocal, fLibrary, fPrompt, fCount, task);
                     task.setStatus("done");
                 } catch (Exception e) {
                     log.error("[开品生图] 异步失败: {}", e.getMessage(), e);
@@ -500,6 +775,7 @@ public class FlowController {
             resp.put("taskId", taskId); resp.put("total", total); resp.put("contextId", ctx.getId());
             resp.put("sampledCount", samples.size()); resp.put("tag", hasTag ? tag : "");
             resp.put("usedRefImage", refLocal != null);
+            resp.put("librarySampledCount", librarySamples.size());
             if (warning != null) resp.put("warning", warning);
             return ResponseEntity.ok(resp);
         } catch (Exception e) {
@@ -509,18 +785,22 @@ public class FlowController {
     }
 
     /**
-     * 开品生图工作体。每张图的输入 = [产品A白底图] + 可选的迪士尼贴纸(轮换) + 可选的产品B参考图，
-     * 最多 3 张——产品A**必须**排第一张（两套 prompt 都写"以第一张图为产品主体/功能本体"，
-     * 08.02 踩过顺序坑：贴纸排第一时模型把贴纸当成了产品主体）。
+     * 开品生图工作体。每张图的输入 = [产品A白底图] + 可选的迪士尼贴纸(轮换) + 可选的产品B参考图
+     * (人工单张固定，或创意素材库随机抽样轮换二者其一)，最多 3 张——产品A**必须**排第一张
+     * （两套 prompt 都写"以第一张图为产品主体/功能本体"，08.02 踩过顺序坑：贴纸排第一时模型把贴纸当成了产品主体）。
      *
      * <p>贴纸和产品B都先缩到 512px 再传（减少上传体积；注意这不影响上游耗时，实测瓶颈在模型推理侧）。
      * count 张结果轮换素材列表（round-robin），流式写 ctx.visual.conceptImages。
      *
-     * @param disneyLocals 迪士尼素材本地路径（可空——无标签时就是空的）
-     * @param refLocal     产品B参考图本地路径（可空）
+     * @param disneyLocals  迪士尼素材本地路径（可空——无标签时就是空的）
+     * @param refLocal      产品B参考图本地路径（人工上传，可空，整批固定同一张）
+     * @param libraryLocals 创意素材库本地路径（可空——未启用素材库碰撞时为空；非空时每张生成图
+     *                      轮换一个不同的库素材，与 refLocal 二选一——两者理论上不会同时非空，
+     *                      因为前端只暴露"人工传B图"/"素材库碰撞"二选一，但这里仍按"素材库优先"
+     *                      处理以防两者都传的边界情况，不报错）
      */
     private void genKaipinImages(ProductContext ctx, List<String> disneyLocals, String userLocal,
-                                  String refLocal, String prompt, int count, GenerationTask task) {
+                                  String refLocal, List<String> libraryLocals, String prompt, int count, GenerationTask task) {
         File tmpOut = new File(appProperties.getPaths().getTempOutputDir(), "kaipin-" + System.nanoTime());
         tmpOut.mkdirs();
         String aspect = "1:1";
@@ -534,19 +814,23 @@ public class FlowController {
         // （另有实测坐实上传体积与耗时无关：424px/23KB 耗 101s，1024px/89KB 耗 79s）。
         // 现在直接用原图，尺寸/比例由 GptImageAgent.prepareInputImage 按目标 size 统一处理。
         List<String> disneySmall = new ArrayList<>(disneyLocals);
+        List<String> librarySmall = new ArrayList<>(libraryLocals);
         String refSmall = refLocal;
-        log.info("[开品生图] 输入构成：产品A + 贴纸{}张 + 产品B{} → 每张图输入 {} 张",
-                disneySmall.size(), refSmall != null ? "有" : "无",
-                1 + (disneySmall.isEmpty() ? 0 : 1) + (refSmall != null ? 1 : 0));
-        // 贴纸和产品B同时在场 → 输入是 3 张，必须补一句交代第三张的角色，
-        // 否则"将后续迪士尼参考图案…"会把产品B也当贴纸素材画进去。
-        // 判据用**实际素材**(disneySmall/refSmall)而非请求参数 hasTag——选了标签但素材库为空时
-        // 会降级成"只用产品B"，那时只有 2 张输入，按 hasTag 加就是在描述一张不存在的图。
+        // "B图槽位"：素材库非空时优先轮换库图(每张不同)，否则退回人工固定单张(可空)。
+        boolean useLibraryRef = !librarySmall.isEmpty();
+        boolean hasBRef = useLibraryRef || refSmall != null;
+        log.info("[开品生图] 输入构成：产品A + 贴纸{}张 + B图({}) → 每张图输入 {} 张",
+                disneySmall.size(), useLibraryRef ? "素材库轮换" + librarySmall.size() + "张" : (refSmall != null ? "人工单张" : "无"),
+                1 + (disneySmall.isEmpty() ? 0 : 1) + (hasBRef ? 1 : 0));
+        // 贴纸和B图同时在场 → 输入是 3 张，必须补一句交代第三张的角色，
+        // 否则"将后续迪士尼参考图案…"会把B图也当贴纸素材画进去。
+        // 判据用**实际素材**(disneySmall/hasBRef)而非请求参数 hasTag——选了标签但素材库为空时
+        // 会降级成"只用B图"，那时只有 2 张输入，按 hasTag 加就是在描述一张不存在的图。
         // 08.04：改用 insertThirdRefClause 插到共用尾巴之前，不再追加到整串最末尾（位置>措辞）。
-        final boolean threeInputs = !disneySmall.isEmpty() && refSmall != null;
+        final boolean threeInputs = !disneySmall.isEmpty() && hasBRef;
         final String promptFull = threeInputs ? insertThirdRefClause(prompt) : prompt;
-        log.info("[开品生图] 第三张说明={}（实际素材：贴纸{}张 + 产品B{}）",
-                threeInputs, disneySmall.size(), refSmall != null ? "有" : "无");
+        log.info("[开品生图] 第三张说明={}（实际素材：贴纸{}张 + B图{}）",
+                threeInputs, disneySmall.size(), hasBRef ? "有" : "无");
 
         // 产出写 conceptImages(设计提案)，不写 mainImages(电商主图)——见 VisualContent.conceptImages 注释。
         synchronized (ctx) {
@@ -581,11 +865,14 @@ public class FlowController {
                         String out = new File(tmpOut, "kaipin-" + i + ".jpg").getAbsolutePath();
                         // 输入顺序是**硬约束**：产品A 必须第一张。两套 prompt 都写"以第一张图为
                         // 产品主体/功能本体"；08.02 踩过坑——贴纸排第一时模型把贴纸当成了产品主体。
-                        // 贴纸(轮换取1张)与产品B都是可选的，按可用情况拼，最多 3 张。
+                        // 贴纸(轮换取1张)与B图都是可选的，按可用情况拼，最多 3 张。
+                        // B图槽位：素材库非空时每张轮换一个不同的库素材(round-robin，同贴纸轮换写法)，
+                        // 否则用人工上传的固定单张(整批同一张，可空)。
                         List<String> refs = new ArrayList<>();
                         refs.add(userLocal);
                         if (!disneySmall.isEmpty()) refs.add(disneySmall.get(i % disneySmall.size()));
-                        if (refSmall != null) refs.add(refSmall);
+                        if (useLibraryRef) refs.add(librarySmall.get(i % librarySmall.size()));
+                        else if (refSmall != null) refs.add(refSmall);
                         // GEN_CONC 由 genWithRetryKaipin 内部按"每次尝试"获取/释放，这里不再整段持有——
                         // 否则一张挂住的图会霸占许可 240s×3，把其它图饿死在排队上（08.04 3/10 真因）。
                         if (genWithRetryKaipin(motifPrompt, refs, userLocal, out, aspect, 1)) {
@@ -621,8 +908,10 @@ public class FlowController {
             okCount = ci.size();
         }
         contextService.save(ctx);
-        log.info("[开品生图] contextId={} 贴纸{}张 产品B{} 目标{}张 → 成功{}张(写入 conceptImages)",
-                ctx.getId(), disneySmall.size(), refSmall != null ? "有" : "无", count, okCount);
+        log.info("[开品生图] contextId={} 贴纸{}张 B图({}) 目标{}张 → 成功{}张(写入 conceptImages)",
+                ctx.getId(), disneySmall.size(),
+                useLibraryRef ? "素材库轮换" + librarySmall.size() + "张" : (refSmall != null ? "人工单张" : "无"),
+                count, okCount);
         // 额度耗尽时优先报它：这是真原因，"成功0张"只是结果。已出的图仍在 conceptImages 里，充值后不用重跑。
         if (quotaErr.get() != null) {
             throw new RuntimeException("中转站账户额度不足，请充值后重试（已出 " + okCount
@@ -1971,6 +2260,9 @@ public class FlowController {
         resp.put("total", t.getTotal());
         resp.put("currentProduct", t.getCurrentProduct());
         resp.put("results", t.getResults());
+        // M21：SKU图换主体抽卡的候选池(按sizeKey分组)，非空才带上，不影响其它任务类型的现有响应形状
+        Map<String, List<String>> extra = t.getExtraSlotsSnapshot();
+        if (!extra.isEmpty()) resp.put("extra", extra);
         return ResponseEntity.ok(resp);
     }
 

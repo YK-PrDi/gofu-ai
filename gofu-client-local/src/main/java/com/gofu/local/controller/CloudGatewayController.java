@@ -38,9 +38,10 @@ public class CloudGatewayController {
     }
 
     /** 转发云端独有前缀：/api/context/**、/api/gen/**、/api/ly-gen/**、/api/flow/**（M8 交错编排）。
-     *  以及开品模式相关端点：/api/kaipin_analyze、/api/disney/**（素材库）。 */
+     *  以及开品模式相关端点：/api/kaipin_analyze、/api/disney/**（迪士尼素材库）、
+     *  /api/creative-material/**（开品创意素材库，市调品图随机碰撞）。 */
     @RequestMapping({"/api/context/**", "/api/gen/**", "/api/ly-gen/**", "/api/flow/**",
-            "/api/kaipin_analyze", "/api/disney/**"})
+            "/api/kaipin_analyze", "/api/disney/**", "/api/creative-material/**"})
     public ResponseEntity<byte[]> forward(HttpServletRequest req,
                                           @RequestBody(required = false) byte[] body) throws Exception {
         String path = req.getRequestURI();

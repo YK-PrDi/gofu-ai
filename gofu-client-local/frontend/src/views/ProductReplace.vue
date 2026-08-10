@@ -23,8 +23,10 @@ const imgUrl = (r) => '/api/gen/img?ref=' + encodeURIComponent(r)
 const mode = ref('single')  // 'single' | 'batch'
 
 // -------------------- 单商品状态（切页不丢的字段挂 prStore，其余局部）--------------------
+// M21：detail/sku 现在是"换主体抽卡"的参考图输入(不是直传终稿)，与白底/参考图同样走文件夹关键词识别。
 const st = reactive({
   white: [], refs: [], detail: [], sku: [], running: false, chaining: false,
+  detailRunning: false, skuRunning: false,
 })
 // 本页 context(经 ctxStore 归属登记,别页 load 顶不掉本页预览)
 const pageCtx = computed(() => ctxStore.currentFor('product-replace'))
@@ -94,6 +96,42 @@ function fileToB64(f) {
   })
 }
 
+// M21：从文件名提尺寸(如 "30cm.jpg"→"30cm")，跟云端 extractSize 同一套规则，保证前后端 sizeKey 口径一致。
+function extractSizeKey(name) {
+  if (!name) return null
+  let m = name.match(/(\d{2,3})\s*(?:CM|cm|厘米)/)
+  if (m) return m[1] + 'cm'
+  m = name.match(/(?<!\d)(\d{2,3})(?!\d)/)
+  return m ? m[1] + 'cm' : null
+}
+
+// M21：把 st.sku(平铺的sku参考图文件列表)按文件名尺寸分组，供 /start-sku 用。提不到尺寸的文件归入 '未知'。
+// 08.09：真实尺寸清单单独提一份(不受"构图统一"合并影响)，供 skuRefsForGenerateLayout 映射用。
+function realSizeKeys(files) {
+  return [...new Set(files.map((f) => extractSizeKey(f.name) || '未知'))]
+}
+function groupSkuBySize(files) {
+  const map = new Map()
+  for (const f of files) {
+    const key = extractSizeKey(f.name) || '未知'
+    if (!map.has(key)) map.set(key, [])
+    map.get(key).push(f)
+  }
+  return [...map.entries()].map(([sizeKey, refs]) => ({ sizeKey, refs }))
+}
+// 08.09：挂钩类"构图统一"——同一模具不同长度只需1张图。勾选后把全部尺寸的参考图合并成单组只跑1次抽卡。
+// sizeKey 仍取第一个真实尺寸(供后端 matchWhiteForItem 按尺寸匹配到一张真实白底图作构图参考，
+// 不能瞎传占位字符串——那样匹配不到白底图会被后端跳过)；displayLabel 单独标"统一构图"给人看；
+// realSizes 记全部真实尺寸，供选中后映射回每个尺寸(见 skuRefsForGenerateLayout)。
+// ⚠️ 尺寸清单必须从 whiteFiles(白底图，命名规范如 30cm.jpg)提取，不能从 skuFiles 提——
+// SKU参考图命名往往不规范(导出UUID)，从它提尺寸会得到假尺寸(08.09 实测踩过：GF-红色移动挂钩
+// sku图是UUID文件名，提出"21cm/44cm"这种巧合数字，跟白底图的30/40/50/60cm对不上)。
+function groupSkuUnified(skuFiles, whiteFiles) {
+  if (!skuFiles.length) return []
+  const sizes = realSizeKeys(whiteFiles && whiteFiles.length ? whiteFiles : skuFiles)
+  return [{ sizeKey: sizes[0], displayLabel: '统一构图', refs: skuFiles, realSizes: sizes }]
+}
+
 // -------------------- 单商品: 选文件夹 --------------------
 function pickFolder() {
   const inp = document.createElement('input')
@@ -142,7 +180,7 @@ async function processSingleFiles(files) {
   if (!prStore.folderName.includes('-')) warns.push(`文件夹名「${prStore.folderName}」没按「品类-主件名」命名（缺"-"），品类/SKU反推会不准。`)
   if (!prStore.count) prStore.count = 100
   const perWhiteApprox = Math.floor(prStore.count / white.length)
-  const extra = (detail.length ? `·详情图${detail.length}张(直传不AI生成)` : '') + (sku.length ? `·SKU图${sku.length}张(直传不AI生成)` : '')
+  const extra = (detail.length ? `·详情图参考${detail.length}张(可换主体抽卡)` : '') + (sku.length ? `·SKU图参考${sku.length}张(可换主体抽卡)` : '')
   prStore.msg = `✓ 已读「${prStore.folderName}」（白底${white.length}张 × 参考${refs.length}张${extra}）。${warns.join(' ')}`
     + (white.length > 1 ? `${white.length} 张白底各自出图，约每张白底分到 ${perWhiteApprox} 张。` : '')
     + `点「开始抽卡」凑${prStore.count}张。`
@@ -247,7 +285,7 @@ async function runBatchItem(idx) {
   item.status = 'running-gacha'; item.pct = 0; item.phase = '启动中…'; item.chainLog = ''
   try {
     const started = await api.post('/api/product-replace/start', {
-      folderName: item.productName, white: item.white, refs: item.refs, detail: item.detail, count: prStore.count || 100,
+      folderName: item.productName, white: item.white, refs: item.refs, count: prStore.count || 100,
     })
     if (started.error) throw new Error(started.error)
     const info = await pollBatchStart(idx, started.replaceId)
@@ -334,8 +372,8 @@ async function confirmBatchAndList() {
   const idx = batch.curIdx
   const log = (msg) => { item.chainLog = msg }
   try {
-    await doChain({ contextId: item.contextId, pickedKeys: item.picked, storeProfile: item.profile, folderName: item.productName, recognized: item.recognized, log,
-      skuRefs: item.sku, hadDetailRefs: (item.detail?.length || 0) > 0 })
+    // M21：详情图/SKU图换主体抽卡面板暂只在单商品模式实现，批量模式沿用现状全AI生成(留给下次)
+    await doChain({ contextId: item.contextId, pickedKeys: item.picked, storeProfile: item.profile, folderName: item.productName, recognized: item.recognized, log })
     item.status = 'done'; item.chainLog = (item.chainLog || '') + '\n✓ 全自动完成。'
   } catch (e) {
     item.status = 'failed'; item.chainLog = (item.chainLog || '') + '\n✗ 失败：' + e.message
@@ -362,7 +400,7 @@ async function startGacha() {
   prStore.pct = 0; prStore.phase = '启动中…'; prStore.msg = ''; prStore.msgType = ''
   try {
     const started = await api.post('/api/product-replace/start', {
-      folderName: prStore.folderName, white: st.white, refs: st.refs, detail: st.detail, count: prStore.count,
+      folderName: prStore.folderName, white: st.white, refs: st.refs, count: prStore.count,
     })
     if (started.error) throw new Error(started.error)
     if (!started.replaceId) throw new Error('未返回 replaceId')
@@ -374,6 +412,10 @@ async function startGacha() {
     await ctxStore.adopt('product-replace', info.contextId)
     prStore.cloudTaskId = info.cloudTaskId
     prStore.contextId = info.contextId
+    // 08.09：主图 contextId 拿到手就自动并行拉起详情图/SKU图抽卡(有参考图才拉)，
+    // 不等用户再手动点——三条链各自独立跑，互不阻塞，只是不用人在中间点两次了。
+    if (st.detail.length) startDetailGacha()
+    if (st.sku.length) startSkuGacha()
     await pollCloudGacha(info.cloudTaskId)
   } catch (e) {
     prStore.msg = '抽卡失败：' + e.message; prStore.msgType = 'err'
@@ -439,6 +481,165 @@ function toggle(key) {
 }
 const isPicked = (key) => prStore.picked.includes(key)
 
+// -------------------- M21：详情图换主体抽卡(独立面板，与主图并行，互不等待) --------------------
+async function startDetailGacha() {
+  if (!st.detail.length) return
+  if (!prStore.contextId) { ElMessage.warning('请先完成①主图抽卡启动(需先建立商品档案)'); return }
+  st.detailRunning = true
+  prStore.detailGachaDone = false; prStore.detailPicked = []; prStore.detailGachaImages = []; prStore.detailCloudTaskId = ''
+  prStore.detailPct = 0; prStore.detailPhase = '启动中…'; prStore.detailMsg = ''; prStore.detailMsgType = ''
+  try {
+    const started = await api.post('/api/product-replace/start-detail', {
+      contextId: prStore.contextId, refs: st.detail, count: prStore.detailCount,
+    })
+    if (started.error) throw new Error(started.error)
+    if (!started.replaceId) throw new Error('未返回 replaceId')
+    const info = await pollDetailStart(started.replaceId)
+    if (!info.cloudTaskId) throw new Error('详情图抽卡启动未返回 cloudTaskId')
+    prStore.detailCloudTaskId = info.cloudTaskId
+    await pollDetailGacha(info.cloudTaskId)
+  } catch (e) {
+    prStore.detailMsg = '详情图抽卡失败：' + e.message; prStore.detailMsgType = 'err'
+  } finally {
+    st.detailRunning = false
+  }
+}
+
+async function pollDetailStart(replaceId) {
+  while (true) {
+    await new Promise((r) => setTimeout(r, 1200))
+    let t
+    try { t = await api.get('/api/product-replace/progress/' + replaceId) } catch (_) { continue }
+    prStore.detailPct = Math.min(t.pct || 0, 60); prStore.detailPhase = t.phase || '处理中…'
+    if (t.done) { if (t.error) throw new Error(t.error); return t }
+  }
+}
+
+async function pollDetailGacha(taskId) {
+  while (true) {
+    await new Promise((r) => setTimeout(r, 1200))
+    let t
+    try { t = await api.get('/api/flow/task/' + taskId) } catch (_) { continue }
+    const done = t.progress || 0, total = t.total || prStore.detailCount
+    prStore.detailPct = 60 + Math.round(38 * done / Math.max(1, total))
+    const succ = t.successCount ?? 0
+    prStore.detailPhase = `抽卡替换中 已尝试${done}/${total}(成功${succ})…` + (done > 0 && succ === 0 ? ' ⚠ 全部失败,请检查生图服务/账户余额' : '')
+    await snapDetailGacha()
+    if (t.status === 'done' || t.status === 'error') {
+      if (t.status === 'error') throw new Error(t.error || `云端生图失败（已尝试${done}/${total}张，成功${succ}张）`)
+      await snapDetailGacha()
+      prStore.detailPct = 100; prStore.detailGachaDone = true
+      prStore.detailMsg = `✓ 详情图抽卡完成，共 ${prStore.detailGachaImages.length} 张。请勾选后确认。`; prStore.detailMsgType = 'ok'
+      return
+    }
+  }
+}
+
+// 候选池快照：详情图候选写在 context.visual.detailImages(建 context 阶段拿到的 contextId)
+async function snapDetailGacha() {
+  if (!prStore.contextId) return
+  try {
+    const c = await api.get('/api/context/' + prStore.contextId)
+    const imgs = (c?.visual?.detailImages || []).filter(Boolean)
+    if (imgs.length) prStore.detailGachaImages = imgs
+  } catch (_) {}
+}
+
+function toggleDetail(key) {
+  const maxPick = st.detail.length
+  const i = prStore.detailPicked.indexOf(key)
+  if (i >= 0) prStore.detailPicked.splice(i, 1)
+  else {
+    if (prStore.detailPicked.length >= maxPick) { ElMessage.warning(`最多选 ${maxPick} 张（与详情图参考图张数一致）`); return }
+    prStore.detailPicked.push(key)
+  }
+}
+const isDetailPicked = (key) => prStore.detailPicked.includes(key)
+const detailGachaPreview = computed(() => prStore.detailGachaImages.map(imgUrl))
+
+// -------------------- M21：SKU图换主体抽卡(按尺寸分组，独立面板) --------------------
+// 08.09：勾选"构图统一"(挂钩类同模具不同长度)时合并成单组只跑1次抽卡，否则按尺寸各自独立跑。
+// 尺寸清单从白底图(st.white)取，SKU参考图命名常不规范，别从它提尺寸(见 groupSkuUnified 注释)。
+const skuGroups = computed(() => prStore.skuUnified ? groupSkuUnified(st.sku, st.white) : groupSkuBySize(st.sku))
+
+async function startSkuGacha() {
+  if (!st.sku.length) return
+  if (!prStore.contextId) { ElMessage.warning('请先完成①主图抽卡启动(需先建立商品档案)'); return }
+  st.skuRunning = true
+  prStore.skuGachaDone = false; prStore.skuPicked = {}; prStore.skuGachaImages = {}; prStore.skuCloudTaskId = ''
+  prStore.skuPct = 0; prStore.skuPhase = '启动中…'; prStore.skuMsg = ''; prStore.skuMsgType = ''
+  try {
+    const groups = skuGroups.value.map((g) => ({ sizeKey: g.sizeKey, refs: g.refs }))
+    const started = await api.post('/api/product-replace/start-sku', {
+      contextId: prStore.contextId, groups, count: prStore.skuCount,
+    })
+    if (started.error) throw new Error(started.error)
+    if (!started.replaceId) throw new Error('未返回 replaceId')
+    const info = await pollSkuStart(started.replaceId)
+    if (!info.cloudTaskId) throw new Error('SKU图抽卡启动未返回 cloudTaskId')
+    prStore.skuCloudTaskId = info.cloudTaskId
+    await pollSkuGacha(info.cloudTaskId)
+  } catch (e) {
+    prStore.skuMsg = 'SKU图抽卡失败：' + e.message; prStore.skuMsgType = 'err'
+  } finally {
+    st.skuRunning = false
+  }
+}
+
+async function pollSkuStart(replaceId) {
+  while (true) {
+    await new Promise((r) => setTimeout(r, 1200))
+    let t
+    try { t = await api.get('/api/product-replace/progress/' + replaceId) } catch (_) { continue }
+    prStore.skuPct = Math.min(t.pct || 0, 60); prStore.skuPhase = t.phase || '处理中…'
+    if (t.done) { if (t.error) throw new Error(t.error); return t }
+  }
+}
+
+async function pollSkuGacha(taskId) {
+  while (true) {
+    await new Promise((r) => setTimeout(r, 1200))
+    let t
+    try { t = await api.get('/api/flow/task/' + taskId) } catch (_) { continue }
+    const done = t.progress || 0, total = t.total || 0
+    prStore.skuPct = 60 + Math.round(38 * done / Math.max(1, total))
+    const succ = t.successCount ?? 0
+    prStore.skuPhase = `抽卡替换中 已尝试${done}/${total}(成功${succ})…` + (done > 0 && succ === 0 ? ' ⚠ 全部失败,请检查生图服务/账户余额' : '')
+    if (t.extra) prStore.skuGachaImages = t.extra   // { sizeKey: [候选图key,...] }，按尺寸分组
+    if (t.status === 'done' || t.status === 'error') {
+      if (t.status === 'error') throw new Error(t.error || `云端生图失败（已尝试${done}/${total}张，成功${succ}张）`)
+      if (t.extra) prStore.skuGachaImages = t.extra
+      prStore.skuPct = 100; prStore.skuGachaDone = true
+      prStore.skuMsg = '✓ SKU图抽卡完成，请每个尺寸勾选1张后确认。'; prStore.skuMsgType = 'ok'
+      return
+    }
+  }
+}
+
+function selectSku(sizeKey, key) {
+  prStore.skuPicked = { ...prStore.skuPicked, [sizeKey]: key }
+}
+const isSkuPicked = (sizeKey, key) => prStore.skuPicked[sizeKey] === key
+function skuPreviewFor(sizeKey) {
+  return (prStore.skuGachaImages[sizeKey] || []).map(imgUrl)
+}
+
+// 把人工筛完的 { sizeKey: 图key } 转成 generate-layout 需要的 sku:[{name,ref}] 格式
+// (name 带尺寸标识，复用云端 attach-sku-images 现成的按提取尺寸配对逻辑)
+// 08.09："构图统一"模式下 skuPicked 只有1个 key(第一个真实尺寸)，选中的这1张图要展开挂到
+// 全部真实尺寸上(同一模具不同长度复用同一张构图，不必每尺寸各出各的)。
+function skuRefsForGenerateLayout() {
+  if (prStore.skuUnified) {
+    const g = skuGroups.value[0]
+    const ref = g && prStore.skuPicked[g.sizeKey]
+    if (!ref || !g.realSizes) return []
+    return g.realSizes.map((sizeKey) => ({ name: sizeKey, ref }))
+  }
+  return Object.entries(prStore.skuPicked)
+    .filter(([, ref]) => ref)
+    .map(([sizeKey, ref]) => ({ name: sizeKey, ref }))
+}
+
 // -------------------- 确认筛选 → step2(详情+SKU图) → 上新 --------------------
 async function confirmAndList() {
   if (prStore.picked.length === 0) { ElMessage.warning('请先勾选主图'); return }
@@ -448,7 +649,8 @@ async function confirmAndList() {
   const log = (msg) => { prStore.chainLog = msg }
   try {
     await doChain({ contextId: prStore.contextId, pickedKeys: prStore.picked, storeProfile: storesStore.targetProfile || '', folderName: prStore.folderName, recognized: { category: prStore.recognizedCategory, productName: prStore.recognizedProductName, skus: prStore.recognizedSkus }, log,
-      skuRefs: st.sku, hadDetailRefs: st.detail.length > 0 })
+      skuRefs: skuRefsForGenerateLayout(), hadDetailRefs: prStore.detailGachaDone && prStore.detailPicked.length > 0,
+      detailPickedKeys: prStore.detailPicked })
     prStore.msg = '✓ 全自动完成：抽卡→筛图→详情/SKU图→方案→定价→上新成功。'; prStore.msgType = 'ok'
   } catch (e) {
     prStore.chainLog = '✗ 失败：' + e.message; prStore.msg = '全自动链失败：' + e.message; prStore.msgType = 'err'
@@ -457,15 +659,22 @@ async function confirmAndList() {
   }
 }
 
-// doChain: pick → generate-layout → step2(详情图+SKU图) → from-context
+// doChain: pick → pick-detail → generate-layout → step2(详情图+SKU图) → from-context
 // log 回调写各自的 chainLog，避免批量模式下日志错写到单商品 prStore.chainLog
-// skuRefs: 用户提供的 SKU 图参考(非空则按尺寸直挂方案 item,不AI生成)
-// hadDetailRefs: 建 context 时是否已直传详情图参考(是则 step2 跳过AI详情图生成,避免被清空重生)
-async function doChain({ contextId, pickedKeys, storeProfile, folderName, recognized, log, skuRefs, hadDetailRefs }) {
+// skuRefs: SKU图换主体抽卡人工筛完的结果[{name,ref}](非空则按尺寸直挂方案 item,不AI生成)
+// hadDetailRefs/detailPickedKeys: 详情图换主体抽卡是否已筛出终稿(是则覆写 detailImages + step2 跳过AI详情图生成)
+async function doChain({ contextId, pickedKeys, storeProfile, folderName, recognized, log, skuRefs, hadDetailRefs, detailPickedKeys }) {
   // 1) 筛选覆写
   log('① 覆写选定主图…')
   const p = await api.post('/api/product-replace/pick', { contextId, keys: pickedKeys })
   if (p.error) throw new Error(p.error)
+
+  // 1b) M21：详情图换主体抽卡人工筛完的终稿覆写进 visual.detailImages(有才做)
+  if (detailPickedKeys && detailPickedKeys.length) {
+    log('①b 覆写选定详情图…')
+    const pd = await api.post('/api/product-replace/pick-detail', { contextId, keys: detailPickedKeys })
+    if (pd.error) throw new Error(pd.error)
+  }
 
   // 2) 生成布局(SKU方案+AI标题+算价)，sku 非空时按尺寸把参考图直挂到方案 item(不AI生成)
   log('② 生成方案/标题/定价…')
@@ -561,8 +770,9 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
       人工筛 6 张后全自动出方案/定价/详情图/SKU图/上新。<br>
       单商品模式：<b>选到商品层文件夹</b>（内含「白底图」「参考图」两个子目录）。
       批量模式：选含「<b>店铺名/商品名</b>」两层结构的根目录，程序自动分组按顺序跑完。<br>
-      可选：再加「<b>详情图</b>」「<b>SKU图</b>」两个子目录，有则直接复用这些参考图（不走 AI 生成），
-      没有则维持现状全自动生成。
+      可选：再加「<b>详情图</b>」「<b>SKU图</b>」两个子目录放对应的参考图，程序会跟主图一样对它们做"换主体抽卡"
+      （只换产品主体、保留场景构图），人工筛完作为终稿，不再走照新主图二次生成的AI；SKU图参考图需按尺寸各放一张
+      （文件名带尺寸，如 30cm.jpg）。没有则维持现状全自动生成。
     </el-alert>
 
     <div class="mode-bar">
@@ -587,6 +797,9 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
             {{ st.running ? '抽卡中…' : `开始抽卡（共 ${prStore.count} 张）` }}
           </el-button>
           <el-button v-if="st.running && prStore.cloudTaskId" @click="cancelGacha">停止</el-button>
+          <span v-if="st.detail.length || st.sku.length" class="cnt-hint">
+            点击后会一起自动跑{{ st.detail.length ? '详情图' : '' }}{{ st.detail.length && st.sku.length ? '、' : '' }}{{ st.sku.length ? 'SKU图' : '' }}抽卡（各自面板设的张数要先调好）
+          </span>
         </div>
         <el-progress v-if="st.running || prStore.pct > 0" :percentage="prStore.pct" :status="prStore.gachaDone ? 'success' : ''" />
         <p v-if="prStore.phase" class="phase">{{ prStore.phase }}</p>
@@ -627,6 +840,75 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
           </el-button>
         </div>
         <pre v-if="prStore.chainLog" class="chainlog">{{ prStore.chainLog }}</pre>
+      </el-card>
+
+      <!-- M21：详情图换主体抽卡(可选，有详情图参考图才显示)，与①②并行独立跑，互不等待 -->
+      <el-card v-if="st.detail.length" class="step">
+        <template #header>
+          详情图换主体抽卡（已选 {{ prStore.detailPicked.length }} / {{ st.detail.length }}，共 {{ prStore.detailGachaImages.length }} 张）
+          <span v-if="st.detailRunning" class="gen-hint">· 生成中…</span>
+        </template>
+        <!-- 08.09：不再要单独点开始——①主图抽卡启动后自动一起跑，这里只需设定张数(要在①开始抽卡前调好) -->
+        <div class="actions">
+          <span class="cnt">
+            抽卡张数
+            <el-input-number v-model="prStore.detailCount" :min="1" :max="100" :step="1" :value-on-clear="100" :disabled="busy" size="small" controls-position="right" style="width: 110px" />
+            <span class="cnt-hint">（跟随①一起自动抽卡，无需单独点开始）</span>
+          </span>
+          <el-button v-if="prStore.detailMsgType === 'err'" :disabled="st.detailRunning || !prStore.contextId" :loading="st.detailRunning" @click="startDetailGacha">
+            重新抽卡
+          </el-button>
+        </div>
+        <el-progress v-if="st.detailRunning || prStore.detailPct > 0" :percentage="prStore.detailPct" :status="prStore.detailGachaDone ? 'success' : ''" />
+        <p v-if="prStore.detailPhase" class="phase">{{ prStore.detailPhase }}</p>
+        <p v-if="prStore.detailMsg" :class="['msg', prStore.detailMsgType]">{{ prStore.detailMsg }}</p>
+        <div v-if="prStore.detailGachaImages.length" class="grid">
+          <div v-for="(m, i) in prStore.detailGachaImages" :key="i" :class="['cell', { on: isDetailPicked(m) }]">
+            <el-image :src="imgUrl(m)" fit="cover" loading="lazy" :preview-src-list="detailGachaPreview"
+              :initial-index="i" preview-teleported hide-on-click-modal />
+            <el-checkbox class="pickbox" :model-value="isDetailPicked(m)" @click.stop @change="toggleDetail(m)" />
+            <span v-if="isDetailPicked(m)" class="badge">{{ prStore.detailPicked.indexOf(m) + 1 }}</span>
+          </div>
+        </div>
+      </el-card>
+
+      <!-- M21：SKU图换主体抽卡(可选，有SKU图参考图才显示)，按尺寸分组各自独立抽卡+筛1张 -->
+      <el-card v-if="st.sku.length" class="step">
+        <template #header>
+          SKU图换主体抽卡（{{ skuGroups.length }} 个尺寸分组）
+          <span v-if="st.skuRunning" class="gen-hint">· 生成中…</span>
+        </template>
+        <!-- 08.09：挂钩类同模具不同长度，勾选后只需1张构图复用到全部尺寸，不必每尺寸各自抽卡。
+             要在①开始抽卡前勾好——①启动后会自动带这批设置一起跑，不再单独点开始。 -->
+        <el-checkbox v-model="prStore.skuUnified" :disabled="busy" style="margin-bottom: 8px">
+          构图统一（同一模具不同长度，只出1张复用到全部尺寸——适用于挂钩类）
+        </el-checkbox>
+        <!-- 08.09：不再要单独点开始——①主图抽卡启动后自动一起跑，这里只需设定张数(要在①开始抽卡前调好) -->
+        <div class="actions">
+          <span class="cnt">
+            每组抽卡张数
+            <el-input-number v-model="prStore.skuCount" :min="1" :max="100" :step="1" :value-on-clear="20" :disabled="busy" size="small" controls-position="right" style="width: 110px" />
+            <span class="cnt-hint">（跟随①一起自动抽卡，无需单独点开始）</span>
+          </span>
+          <el-button v-if="prStore.skuMsgType === 'err'" :disabled="st.skuRunning || !prStore.contextId" :loading="st.skuRunning" @click="startSkuGacha">
+            重新抽卡
+          </el-button>
+        </div>
+        <el-progress v-if="st.skuRunning || prStore.skuPct > 0" :percentage="prStore.skuPct" :status="prStore.skuGachaDone ? 'success' : ''" />
+        <p v-if="prStore.skuPhase" class="phase">{{ prStore.skuPhase }}</p>
+        <p v-if="prStore.skuMsg" :class="['msg', prStore.skuMsgType]">{{ prStore.skuMsg }}</p>
+        <div v-for="g in skuGroups" :key="g.sizeKey" class="psec">
+          <div class="psec-t">{{ g.displayLabel ? `${g.displayLabel}（将复用到：${g.realSizes.join('、')}）` : `尺寸「${g.sizeKey}」` }}
+            （已选 {{ prStore.skuPicked[g.sizeKey] ? 1 : 0 }} / 1，
+            共 {{ (prStore.skuGachaImages[g.sizeKey] || []).length }} 张）</div>
+          <div class="grid">
+            <div v-for="(m, i) in (prStore.skuGachaImages[g.sizeKey] || [])" :key="i" :class="['cell', { on: isSkuPicked(g.sizeKey, m) }]">
+              <el-image :src="imgUrl(m)" fit="cover" loading="lazy" :preview-src-list="skuPreviewFor(g.sizeKey)"
+                :initial-index="i" preview-teleported hide-on-click-modal />
+              <el-checkbox class="pickbox" :model-value="isSkuPicked(g.sizeKey, m)" @click.stop @change="selectSku(g.sizeKey, m)" />
+            </div>
+          </div>
+        </div>
       </el-card>
 
       <!-- ③ 成品预览:确认后才出现。选定主图 → 详情图 → SKU 图,随生成流式刷入 -->

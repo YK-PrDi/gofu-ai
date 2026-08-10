@@ -22,6 +22,9 @@ export const useKaipinStore = defineStore('kaipin', {
     focus: 'cost', focusText: '', style: '', styleText: '',
     // 生图配置（08.03 删掉 n：抽样数改由后端按 genCount 自动推导，不再让用户设）
     selectedTag: '',
+    // 08.08：产品B来源二选一——人工上传(imageBPreview) 或 创意素材库随机碰撞(useLibrary)。
+    // 选中素材库时不再要求 imageBPreview，后端按 genCount 自动抽样、每张轮换不同的库素材。
+    useLibrary: false,
     genCount: 6,
     genPrompt: '',
     // 生图结果

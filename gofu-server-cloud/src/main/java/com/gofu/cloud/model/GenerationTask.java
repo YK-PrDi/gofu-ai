@@ -1,7 +1,10 @@
 package com.gofu.cloud.model;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -20,6 +23,10 @@ public class GenerationTask {
     private volatile String currentProduct = "";
     private final List<Map<String, Object>> results = new CopyOnWriteArrayList<>();
     private final long createdAt = System.currentTimeMillis();
+    // M21：SKU图换主体抽卡的候选池，任务级、不落库(不进 ProductContext)——按 sizeKey 分组，每组预分配
+    // 固定长度数组、逐张按 idx 写入，跟 ProductContext.visual 里的槽位流式写入是同一思路，只是生命周期
+    // 绑定这个临时任务，任务过期候选池自然随之丢弃，不占用持久化结构。
+    private final Map<String, String[]> extraSlots = new ConcurrentHashMap<>();
 
     public GenerationTask(String id, int total) {
         this.id = id;
@@ -43,4 +50,35 @@ public class GenerationTask {
     public List<Map<String, Object>> getResults() { return results; }
     public void addResult(Map<String, Object> r) { results.add(r); }
     public long getCreatedAt() { return createdAt; }
+
+    /** M21：为某个 sizeKey 预分配 count 个 null 槽(候选池初始化)，逐张生成完成后按 idx 写入。 */
+    public void initExtraSlot(String sizeKey, int count) {
+        extraSlots.put(sizeKey, new String[count]);
+    }
+
+    /** M21：候选池某 sizeKey 的第 idx 张写入完成的图 key(线程安全，多个 sizeKey 并发写互不影响)。 */
+    public void setExtraSlot(String sizeKey, int idx, String key) {
+        String[] arr = extraSlots.get(sizeKey);
+        if (arr != null && idx >= 0 && idx < arr.length) arr[idx] = key;
+    }
+
+    /** M21：候选池快照(sizeKey → 已出的候选图key列表，跳过未出的null槽)，供前端轮询逐张展示。 */
+    public Map<String, List<String>> getExtraSlotsSnapshot() {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        for (Map.Entry<String, String[]> e : extraSlots.entrySet()) {
+            List<String> keys = new ArrayList<>();
+            for (String k : e.getValue()) if (k != null) keys.add(k);
+            out.put(e.getKey(), keys);
+        }
+        return out;
+    }
+
+    /** M21：某 sizeKey 已出的候选张数(跳过未出的null槛)，收尾统计成功数用。 */
+    public int countExtraSlotFilled(String sizeKey) {
+        String[] arr = extraSlots.get(sizeKey);
+        if (arr == null) return 0;
+        int c = 0;
+        for (String k : arr) if (k != null) c++;
+        return c;
+    }
 }

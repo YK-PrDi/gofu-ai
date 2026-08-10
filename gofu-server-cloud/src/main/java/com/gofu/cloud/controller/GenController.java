@@ -76,7 +76,14 @@ public class GenController {
             File tmp = File.createTempFile("upload-", "." + ext);
             java.nio.file.Files.write(tmp.toPath(), bytes);
             // 永久公网 URL：快麦会长期存 picPath，不能用 7 天签名 URL
-            String publicUrl = cosService.uploadPublic(tmp, UUID.randomUUID() + "." + ext);
+            // 08.09：COS key 原为纯 UUID，前端原始文件名(常含尺寸/编码，如"30cm.jpg")在此永久丢失，
+            // 导致下游 matchWhiteForItem/rankPairWhites 从白底图URL反推尺寸/编码全部失效
+            // （产品替换"构图统一"实测踩到：4张按尺寸命名的白底图上传后全变UUID，"未匹配到对应白底图"）。
+            // 保留原名(可选入参 name，通常带自己的扩展名，先去掉避免和下面拼的 ext 重复；
+            // 再清理成安全字符防路径穿越)拼进 key，前缀仍留 UUID 防重名。
+            String origName = String.valueOf(body.getOrDefault("name", "")).trim().replaceAll("\\.[^.]+$", "");
+            String safeName = origName.isBlank() ? "" : "-" + origName.replaceAll("[^\\w\\u4e00-\\u9fa5.-]", "_");
+            String publicUrl = cosService.uploadPublic(tmp, UUID.randomUUID() + safeName + "." + ext);
             tmp.delete();
             return ResponseEntity.ok(Map.of("imageRef", publicUrl, "signedUrl", publicUrl));
         } catch (Exception e) {

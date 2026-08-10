@@ -390,7 +390,9 @@ public class StyleImportService {
         for (UpImg img : imgs) {
             if (img.b64() == null || img.b64().isBlank()) continue;
             String ext = "png".equalsIgnoreCase(img.ext()) ? "png" : "jpg";
-            Map<String, Object> resp = postJson("/api/gen/upload-image", Map.of("base64", img.b64(), "ext", ext));
+            // 08.09：带上原始文件名(name)，云端拼进 COS key 保留尺寸/编码信息——
+            // 否则白底图上传后全变UUID，下游 matchWhiteForItem/rankPairWhites 反推尺寸全部失效。
+            Map<String, Object> resp = postJson("/api/gen/upload-image", Map.of("base64", img.b64(), "ext", ext, "name", img.name()));
             String ref = resp.get("imageRef") != null ? String.valueOf(resp.get("imageRef")) : null;
             if (ref != null && !ref.isBlank()) keys.add(ref);
             else log.warn("导入上传失败(无 imageRef): {}", img.name());
@@ -476,7 +478,7 @@ public class StyleImportService {
         for (UpImg s : skuImgs) {
             if (s.b64() == null || s.b64().isBlank()) continue;
             String ext = "png".equalsIgnoreCase(s.ext()) ? "png" : "jpg";
-            Map<String, Object> resp = postJson("/api/gen/upload-image", Map.of("base64", s.b64(), "ext", ext));
+            Map<String, Object> resp = postJson("/api/gen/upload-image", Map.of("base64", s.b64(), "ext", ext, "name", s.name()));
             String ref = resp.get("imageRef") != null ? String.valueOf(resp.get("imageRef")) : null;
             if (ref != null && !ref.isBlank()) {
                 Map<String, Object> m = new LinkedHashMap<>();

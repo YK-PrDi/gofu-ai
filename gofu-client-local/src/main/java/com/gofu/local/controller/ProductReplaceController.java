@@ -28,9 +28,8 @@ public class ProductReplaceController {
     }
 
     /**
-     * 启动抽卡。入参 {@code { folderName, white:[{name,b64,ext}], refs:[{name,b64,ext}], detail?:[{name,b64,ext}], count?=100 }}。
-     * white=产品白底图(要替换进去的主体)；refs=N 张构图参考图(被替换)；detail=可选详情图参考(有则直接用,不走AI详情图生成)。
-     * 异步，返回 replaceId 轮询 /progress。
+     * 启动主图抽卡。入参 {@code { folderName, white:[{name,b64,ext}], refs:[{name,b64,ext}], count?=100 }}。
+     * white=产品白底图(要替换进去的主体)；refs=N 张构图参考图(被替换)。异步，返回 replaceId 轮询 /progress。
      */
     @PostMapping("/start")
     public ResponseEntity<?> start(@RequestBody Map<String, Object> body) {
@@ -38,12 +37,55 @@ public class ProductReplaceController {
         if (folderName.isBlank()) return ResponseEntity.badRequest().body(Map.of("error", "folderName 不能为空"));
         List<StyleImportService.UpImg> white = toUpImgs(body.get("white"));
         List<StyleImportService.UpImg> refs = toUpImgs(body.get("refs"));
-        List<StyleImportService.UpImg> detail = toUpImgs(body.get("detail"));
         if (white.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "缺产品白底图(white)"));
         if (refs.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "缺构图参考图(refs，至少 1 张)"));
         int count = body.get("count") instanceof Number n ? Math.max(1, n.intValue()) : 100;
         String replaceId = java.util.UUID.randomUUID().toString();
-        service.startAsync(replaceId, folderName, white, refs, detail, count);
+        service.startAsync(replaceId, folderName, white, refs, count);
+        return ResponseEntity.ok(Map.of("replaceId", replaceId));
+    }
+
+    /**
+     * M21：启动详情图换主体抽卡。跟主图抽卡是同一套机制,只是落地口是 visual.detailImages，且复用主图抽卡
+     * 已建好的 contextId(不重新建档)。入参 {@code { contextId, refs:[{name,b64,ext}], count?=100 }}。
+     * 异步，返回 replaceId 轮询 /progress(与主图共用同一进度接口，字段语义一致)。
+     */
+    @PostMapping("/start-detail")
+    public ResponseEntity<?> startDetail(@RequestBody Map<String, Object> body) {
+        String contextId = String.valueOf(body.getOrDefault("contextId", ""));
+        if (contextId.isBlank()) return ResponseEntity.badRequest().body(Map.of("error", "contextId 不能为空"));
+        List<StyleImportService.UpImg> refs = toUpImgs(body.get("refs"));
+        if (refs.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "缺详情图参考图(refs，至少 1 张)"));
+        int count = body.get("count") instanceof Number n ? Math.max(1, n.intValue()) : 100;
+        String replaceId = java.util.UUID.randomUUID().toString();
+        service.startDetailAsync(replaceId, contextId, refs, count);
+        return ResponseEntity.ok(Map.of("replaceId", replaceId));
+    }
+
+    /**
+     * M21：启动SKU图换主体抽卡。每规格一组参考图，各组独立换主体、各自凑 count 张候选(不落库，任务级)。
+     * 入参 {@code { contextId, groups:[{sizeKey, refs:[{name,b64,ext}]}], count?=20(每组张数) }}。
+     * 异步，返回 replaceId 轮询 /progress；done 后带 cloudTaskId，前端轮询云端 /api/flow/task 的 extra 字段
+     * (sizeKey → 候选图key列表)。
+     */
+    @PostMapping("/start-sku")
+    @SuppressWarnings("unchecked")
+    public ResponseEntity<?> startSku(@RequestBody Map<String, Object> body) {
+        String contextId = String.valueOf(body.getOrDefault("contextId", ""));
+        if (contextId.isBlank()) return ResponseEntity.badRequest().body(Map.of("error", "contextId 不能为空"));
+        List<Map<String, Object>> rawGroups = body.get("groups") instanceof List
+                ? (List<Map<String, Object>>) body.get("groups") : List.of();
+        if (rawGroups.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "groups 不能为空(至少1个尺寸分组)"));
+        List<ProductReplaceService.SkuRefGroup> groups = new ArrayList<>();
+        for (Map<String, Object> g : rawGroups) {
+            String sizeKey = String.valueOf(g.getOrDefault("sizeKey", "")).trim();
+            List<StyleImportService.UpImg> refs = toUpImgs(g.get("refs"));
+            if (!sizeKey.isEmpty() && !refs.isEmpty()) groups.add(new ProductReplaceService.SkuRefGroup(sizeKey, refs));
+        }
+        if (groups.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "所有分组均缺 sizeKey 或 refs"));
+        int countPerGroup = body.get("count") instanceof Number n ? Math.max(1, n.intValue()) : 20;
+        String replaceId = java.util.UUID.randomUUID().toString();
+        service.startSkuAsync(replaceId, contextId, groups, countPerGroup);
         return ResponseEntity.ok(Map.of("replaceId", replaceId));
     }
 
@@ -71,6 +113,21 @@ public class ProductReplaceController {
                 ? ((List<Object>) body.get("keys")).stream().map(String::valueOf).toList() : List.of();
         try {
             service.pickMains(contextId, keys);
+            return ResponseEntity.ok(Map.of("ok", true, "picked", keys.size()));
+        } catch (Exception e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    /** M21：人工筛详情图：把选中的图 key 覆写进 context.visual.detailImages。入参 {@code { contextId, keys:[...] }}。 */
+    @PostMapping("/pick-detail")
+    @SuppressWarnings("unchecked")
+    public ResponseEntity<?> pickDetail(@RequestBody Map<String, Object> body) {
+        String contextId = String.valueOf(body.getOrDefault("contextId", ""));
+        List<String> keys = body.get("keys") instanceof List
+                ? ((List<Object>) body.get("keys")).stream().map(String::valueOf).toList() : List.of();
+        try {
+            service.pickDetail(contextId, keys);
             return ResponseEntity.ok(Map.of("ok", true, "picked", keys.size()));
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));

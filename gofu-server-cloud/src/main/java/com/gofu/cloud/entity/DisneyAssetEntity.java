@@ -16,7 +16,8 @@ import lombok.Data;
 @Entity
 @Table(name = "disney_asset", indexes = {
         @Index(name = "idx_disney_tag", columnList = "tag"),
-        @Index(name = "idx_disney_tenant", columnList = "tenant_id")
+        @Index(name = "idx_disney_tenant", columnList = "tenant_id"),
+        @Index(name = "idx_disney_group", columnList = "asset_group")
 })
 public class DisneyAssetEntity {
 
@@ -27,7 +28,15 @@ public class DisneyAssetEntity {
     @Column(name = "tenant_id", nullable = false, length = 64)
     private String tenantId = "default";
 
-    /** 分类标签，来源于素材文件夹名（如"米奇"、"冰雪奇缘"） */
+    /**
+     * 素材大组（08.10 新增）：「迪士尼元素」/「中华元素」，供开品标签选择器分组展示
+     * （仿品类选择器：先选组，再选组内标签）。历史数据（导入脚本早期批次）没有这个字段，
+     * 建表时给默认值"迪士尼元素"兜底，不强制回填。
+     */
+    @Column(name = "asset_group", nullable = false, length = 32)
+    private String group = "迪士尼元素";
+
+    /** 分类标签，即角色/系列名（如"米奇"、"冰雪奇缘"、"十二生肖"），组内的细分维度 */
     @Column(nullable = false, length = 128)
     private String tag;
 

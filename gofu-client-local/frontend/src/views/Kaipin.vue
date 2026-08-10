@@ -8,6 +8,8 @@ import { api } from '@/api.js'
 import { useContextStore } from '@/stores/context.js'
 import { useKaipinStore } from '@/stores/kaipin.js'
 import { useImageDownload } from '@/composables/useImageDownload.js'
+import CreativeMaterialDialog from '@/components/CreativeMaterialDialog.vue'
+import DisneyMaterialDialog from '@/components/DisneyMaterialDialog.vue'
 
 const ctxStore = useContextStore()
 const kpStore = useKaipinStore()
@@ -40,8 +42,31 @@ const analyzing = ref(false)
 const generating = ref(false)
 
 // ─── 标签列表（局部，onMounted 加载一次） ───
-const tags = ref([])
+// 08.10：改成按大组分层（迪士尼元素/中华元素），仿品类选择器"先选组再选组内标签"的交互。
+// tagGroups = {"迪士尼元素": [{tag,count},...], "中华元素": [...]}；selectedGroup 是当前选中的组，
+// 决定下拉框显示哪一组的标签。旧的扁平 tags 不再用。
+const tagGroups = ref({})
+const selectedGroup = ref('')   // 当前选中的大组
 const tagsErr = ref('')   // 非空=拉取标签失败(与"真的没素材"区分开)
+const groupOptions = computed(() => Object.keys(tagGroups.value))
+const tagsInGroup = computed(() => tagGroups.value[selectedGroup.value] || [])
+// 迪士尼素材库管理弹窗（08.10 新增，用户自传素材）
+const disneyDialogOpen = ref(false)
+
+// ─── 创意素材库（08.08：产品B来源第二条路，与人工上传二选一） ───
+const materialDialogOpen = ref(false)
+const materialCount = ref(0)
+async function loadMaterialCount() {
+  try {
+    const d = await api.get('/api/creative-material/list')
+    materialCount.value = d.count || 0
+  } catch (_) { /* 静默失败，素材库是可选功能，不打扰主流程 */ }
+}
+// 选中素材库时清空人工B图（二选一，避免同时传两种B图来源产生歧义）
+function onSelectLibrary(v) {
+  input.useLibrary = v
+  if (v) { input.imageBPreview = ''; input.imageBExt = 'jpg'; input.imageBName = '' }
+}
 
 // ─── 切页保留的状态统一读 kpStore ───
 // 读 conceptImages(开品设计提案)，不是 mainImages(电商主图)——开品产出的是"还不存在的产品"的
@@ -65,22 +90,32 @@ onMounted(async () => {
     try { await ctxStore.adopt('kaipin', own) } catch (_) {}
   }
   await loadTags()
+  await loadMaterialCount()
 })
 
 // 标签加载:失败与"真的没素材"必须分开报。原来 catch 只 console.warn,页面一律显示
 // 「未找到标签，请先导入素材」——但请求失败(云端没起/连错库/网络断)时素材其实在，
 // 这条提示会把人引到"再导一遍素材"的错方向(08.02 用户实际踩到)。
+// 08.10：改拉分组接口，不再自动选中首组/首标签——同样是"不能让某个选项永远选不上"的顾虑
+// （见下方注释），默认组和标签都留空，用户自己选。
 async function loadTags() {
   tagsErr.value = ''
   try {
-    const d = await api.get('/api/disney/tags')
-    tags.value = (d.tags || []).map(t => ({ value: t.tag, label: t.tag + '（' + t.count + '张）' }))
-    // 不再自动选中首个标签——那会让「不使用贴纸」这个选项永远选不上，
-    // 用户想走「产品A+产品B 碰撞」的原始路径就被贴纸抢走了。默认留空，用户自己选。
+    const d = await api.get('/api/disney/tags-by-group')
+    tagGroups.value = d.groups || {}
+    // 若当前选中的组已不存在（如刚删完该组最后一张素材），清空选择，避免下拉框卡在死值上
+    if (selectedGroup.value && !tagGroups.value[selectedGroup.value]) {
+      selectedGroup.value = ''; kpStore.selectedTag = ''
+    }
   } catch (e) {
     tagsErr.value = e.message || String(e)
     console.warn('[开品] 加载标签失败:', tagsErr.value)
   }
+}
+// 切组后清空已选标签（组和标签是两级级联，换组不该带着上一组的标签值）
+function onSelectGroup(g) {
+  selectedGroup.value = g
+  kpStore.selectedTag = ''
 }
 
 // ─── 图片选取 ───
@@ -157,9 +192,9 @@ async function uploadImage(previewB64, ext, label) {
 // ─── 先建 context 再生图 ───
 async function startGenerate() {
   // 标签不再必选：开品的原始玩法是「产品A + 产品B 碰撞出新产品」，贴纸是另一条路。
-  // 两条至少要有一条，否则没有任何可碰撞的参考。
-  if (!kpStore.selectedTag && !input.imageBPreview) {
-    ElMessage.warning('请选择迪士尼标签，或上传产品B参考图（至少要有一个碰撞参考）'); return
+  // 08.08 再加"创意素材库随机碰撞"这条路。三条至少要有一条，否则没有任何可碰撞的参考。
+  if (!kpStore.selectedTag && !input.imageBPreview && !input.useLibrary) {
+    ElMessage.warning('请选择迪士尼标签、上传产品B参考图，或启用创意素材库碰撞（至少要有一个碰撞参考）'); return
   }
   if (!input.imageAPreview) { ElMessage.warning('请上传产品A白底图（生图必须有产品本体）'); return }
   generating.value = true; kpStore.genDone = false; kpStore.picked = []; kpStore.cloudTaskId = ''
@@ -200,6 +235,7 @@ async function startGenerate() {
       .join('\n')
     const d = await api.post('/api/flow/kaipin-generate', {
       contextId, userImageRef, refImageRef, tag: kpStore.selectedTag,
+      useLibrary: input.useLibrary,
       count: kpStore.genCount, designNote,
       // 高级自定义（kpStore.genPrompt）仍走 prompt 入参：显式传了后端就整段照用、不插分析卡。
       // 目前界面没有这个输入框，故实际恒为空；留着接口是为了直连 API 调试时能整段覆盖。
@@ -278,12 +314,22 @@ const isPicked = (key) => kpStore.picked.includes(key)
           <el-input v-model="input.productA" placeholder="产品A描述（名称/型号/材质等）" class="mt8" />
         </el-col>
         <el-col :span="12">
-          <div class="img-upload-area secondary" @click="$refs.inputB.click()">
-            <img v-if="input.imageBPreview" :src="input.imageBPreview" class="preview-img" />
-            <span v-else class="upload-hint">（可选）产品B：造型灵感/设计语言参考</span>
+          <el-radio-group :model-value="input.useLibrary" size="small" class="mb8" @change="onSelectLibrary">
+            <el-radio-button :value="false">人工上传产品B图</el-radio-button>
+            <el-radio-button :value="true">创意素材库随机碰撞</el-radio-button>
+          </el-radio-group>
+          <div v-if="!input.useLibrary">
+            <div class="img-upload-area secondary" @click="$refs.inputB.click()">
+              <img v-if="input.imageBPreview" :src="input.imageBPreview" class="preview-img" />
+              <span v-else class="upload-hint">（可选）产品B：造型灵感/设计语言参考</span>
+            </div>
+            <input ref="inputB" type="file" accept="image/*" style="display:none" @change="pickImageB" />
+            <el-input v-model="input.productB" placeholder="产品B描述（可选）" class="mt8" />
           </div>
-          <input ref="inputB" type="file" accept="image/*" style="display:none" @change="pickImageB" />
-          <el-input v-model="input.productB" placeholder="产品B描述（可选）" class="mt8" />
+          <div v-else class="library-hint">
+            <p>素材库共 <b>{{ materialCount }}</b> 个市调品，生成时将随机抽取参与本次碰撞（每张生成图轮换不同的品，数量不足时循环使用）。</p>
+            <el-button size="small" @click="materialDialogOpen = true">管理素材库</el-button>
+          </div>
         </el-col>
       </el-row>
       <el-input v-model="input.selling" type="textarea" :rows="2" placeholder="核心卖点/目标人群/使用场景（可选）" class="mt8" />
@@ -313,7 +359,7 @@ const isPicked = (key) => kpStore.picked.includes(key)
 
     <!-- ② 分析卡片编辑 + 选标签 + 生图 -->
     <el-card v-if="kpStore.analyzed" class="step">
-      <template #header>② 编辑分析卡片 + 选迪士尼标签 + 生图</template>
+      <template #header>② 编辑分析卡片 + 选贴纸标签 + 生图</template>
       <div class="fields-grid">
         <div v-for="(field, i) in kpStore.fields" :key="i" class="field-item">
           <span class="field-key">{{ field.key }}</span>
@@ -322,27 +368,34 @@ const isPicked = (key) => kpStore.picked.includes(key)
       </div>
       <el-divider />
       <el-row :gutter="12" align="middle" class="gen-opts">
-        <el-col :span="8">
-          <span class="label">迪士尼标签</span>
-          <el-select v-model="kpStore.selectedTag" size="small" style="width:160px" placeholder="不使用贴纸" clearable>
+        <el-col :span="10">
+          <!-- 08.10：改成仿品类选择器的两级——先选大组(迪士尼元素/中华元素)，再选组内标签(角色/系列)。
+               不自动选中首组/首标签:同上一版的顾虑，别把"不使用贴纸"这个空值选项挤没了。 -->
+          <span class="label">贴纸标签</span>
+          <el-select v-model="selectedGroup" size="small" style="width:110px" placeholder="选大组" clearable @change="onSelectGroup">
+            <el-option v-for="g in groupOptions" :key="g" :value="g" :label="g" />
+          </el-select>
+          <el-select v-model="kpStore.selectedTag" size="small" style="width:150px" placeholder="不使用贴纸"
+            clearable :disabled="!selectedGroup" class="ml8">
             <!-- 空值=不用贴纸,走「产品A+产品B 碰撞」这条原始路径 -->
             <el-option value="" label="不使用贴纸（用产品B碰撞）" />
-            <el-option v-for="t in tags" :key="t.value" :value="t.value" :label="t.label" />
+            <el-option v-for="t in tagsInGroup" :key="t.tag" :value="t.tag" :label="`${t.tag}（${t.count}张）`" />
           </el-select>
+          <el-button size="small" class="ml8" @click="disneyDialogOpen = true">管理素材库</el-button>
           <!-- 拉取失败 ≠ 没素材:失败时给出真实原因+重试,不再误导用户去重新导素材 -->
-          <span v-if="tagsErr" class="hint">
+          <div v-if="tagsErr" class="hint">
             （读取素材库失败：{{ tagsErr }}——素材可能是在的，先确认云端 5020 已启动且连的是同一个 gofu-cloud.db
             <el-button link type="primary" size="small" @click="loadTags">重试</el-button>）
-          </span>
-          <span v-else-if="!tags.length" class="hint">（素材库为空，可上传产品B图走碰撞路径）</span>
+          </div>
+          <div v-else-if="!groupOptions.length" class="hint">（素材库为空，点「管理素材库」上传，或上传产品B图走碰撞路径）</div>
         </el-col>
-        <el-col :span="8">
+        <el-col :span="7">
           <span class="label">生成张数</span>
           <el-input-number v-model="kpStore.genCount" :min="1" :max="100" :step="1" :value-on-clear="6"
             size="small" controls-position="right" style="width:90px" />
           <span class="hint-gray ml8">参考素材按张数自动抽取，不重样</span>
         </el-col>
-        <el-col :span="8">
+        <el-col :span="7">
           <div class="actions">
             <el-button type="primary" :loading="generating" :disabled="busy" @click="startGenerate">
               {{ generating ? '生图中…' : '开始生图' }}
@@ -384,6 +437,9 @@ const isPicked = (key) => kpStore.picked.includes(key)
         <span class="hint-gray">图片存到浏览器默认下载目录</span>
       </div>
     </el-card>
+
+    <CreativeMaterialDialog v-model="materialDialogOpen" @changed="loadMaterialCount" />
+    <DisneyMaterialDialog v-model="disneyDialogOpen" @changed="loadTags" />
   </div>
 </template>
 
@@ -392,9 +448,12 @@ const isPicked = (key) => kpStore.picked.includes(key)
 .tag { font-size: 12px; background: #fef0f0; color: #e6553a; padding: 2px 8px; border-radius: 10px; vertical-align: middle; }
 .step { margin-bottom: 16px; }
 .mt8 { margin-top: 8px; }
+.mb8 { margin-bottom: 8px; }
 .ml8 { margin-left: 8px; }
 .label { font-size: 13px; color: #606266; margin-right: 6px; }
-.hint { font-size: 12px; color: #f56c6c; margin-left: 6px; }
+.hint { font-size: 12px; color: #f56c6c; margin-top: 4px; }
+.library-hint { padding: 12px; background: #f5f7fa; border-radius: 8px; font-size: 13px; color: #606266; }
+.library-hint p { margin: 0 0 8px; }
 .img-upload-area { border: 2px dashed #dcdfe6; border-radius: 8px; height: 140px; display: flex; align-items: center; justify-content: center; cursor: pointer; overflow: hidden; background: #fafafa; }
 .img-upload-area.secondary { background: #f5f7fa; }
 .img-upload-area:hover { border-color: #409eff; }

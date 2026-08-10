@@ -7,6 +7,11 @@ export const useProductReplaceStore = defineStore('productReplace', {
     folderName: '',
     refsCount: 0,       // 抽卡启动时快照的参考图张数(重启后也能显示正确上限)
     count: 100,
+    // 08.09：详情图/SKU图各自独立张数(原来跟主图共用count，SKU还是硬编码20，三条链各自独立
+    // 抽卡，理应各自能调)。detailCount 默认跟count同步(常见用法是三个都设一样)，skuCount单独给
+    // 一个更小默认值(SKU图通常每尺寸/构图只要几张挑1张，不必跟主图一样量级)。
+    detailCount: 100,
+    skuCount: 20,
     msg: '', msgType: '',
     phase: '', pct: 0,
     gachaDone: false,
@@ -21,6 +26,19 @@ export const useProductReplaceStore = defineStore('productReplace', {
     recognizedCategory: '',
     recognizedProductName: '',
     recognizedSkus: [],
+    // M21：详情图换主体抽卡面板状态(与主图抽卡同构，跟主图并行独立跑，互不等待)
+    detailCloudTaskId: '', detailPct: 0, detailPhase: '', detailMsg: '', detailMsgType: '',
+    detailGachaDone: false, detailPicked: [],
+    // 候选池快照(同 gachaImages 语义：/pick-detail 会覆写 context.visual.detailImages 成筛中的那几张，
+    // 筛选区需要保留全集才能重选)
+    detailGachaImages: [],
+    // M21：SKU图换主体抽卡面板状态。按尺寸分组，候选池不落库(任务级extra字段)，故这里直接存轮询快照。
+    skuCloudTaskId: '', skuPct: 0, skuPhase: '', skuMsg: '', skuMsgType: '', skuGachaDone: false,
+    skuPicked: {},       // { [sizeKey]: 选中的图key }
+    skuGachaImages: {},  // { [sizeKey]: [候选图key,...] }
+    // 08.09：挂钩类"构图统一"开关——同一模具不同长度，只需1张图复用到全部尺寸，不必每尺寸各自抽卡。
+    // 勾选后 skuGroups 合并成单组只跑1次抽卡，选中结果映射到全部真实尺寸(见 skuRefsForGenerateLayout)。
+    skuUnified: false,
     // 批量状态(白底/参考图 base64 太大不存,切页回来 pending 行需重选文件夹)
     batchItems: [],   // [{shopName,productName,status,profile,warnReason,contextId,cloudTaskId,pct,phase,gachaDone,picked,gachaImages,chainLog,refsCount,whiteCount}]
     batchCurIdx: -1,
@@ -37,6 +55,13 @@ export const useProductReplaceStore = defineStore('productReplace', {
       this.pct = 0
       this.msg = ''
       this.msgType = ''
+      this.detailCloudTaskId = ''; this.detailPct = 0; this.detailPhase = ''
+      this.detailMsg = ''; this.detailMsgType = ''; this.detailGachaDone = false
+      this.detailPicked = []; this.detailGachaImages = []
+      this.skuCloudTaskId = ''; this.skuPct = 0; this.skuPhase = ''
+      this.skuMsg = ''; this.skuMsgType = ''; this.skuGachaDone = false
+      this.skuPicked = {}; this.skuGachaImages = {}
+      this.skuUnified = false
       useContextStore().releaseOwner('product-replace')
     },
     syncBatchItem(idx, item) {

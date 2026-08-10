@@ -60,7 +60,7 @@ public final class PromptLab {
 
     private record Args(String category, String skuHint, String kind, int n, String whitePath,
                         boolean gen, String variant, boolean hasFilter, String contextId,
-                        String tag, boolean refB, String note, String style) {}
+                        String tag, boolean refB, String note, String style, String ref2Path) {}
 
     private static Args parse(String[] argv) {
         Map<String, String> kv = new LinkedHashMap<>();
@@ -90,7 +90,8 @@ public final class PromptLab {
                 kv.get("note"),
                 // 默认 random 与生产前端一致(entry.js genOpts.styleId='random')，不是空——
                 // 生产链 resolveStylePrompt 对空/random 都会随机抽 9 种之一，永不返回空串。
-                kv.getOrDefault("style", "random"));
+                kv.getOrDefault("style", "random"),
+                kv.get("ref2"));
     }
 
     private static void usage() {
@@ -98,9 +99,15 @@ public final class PromptLab {
                 离线 prompt 台。用法：
                   --cat  <品类>        main/detail/sku 必填（kaipin 不需要）。可传全路径或裸叶子「锅盖架」
                   --sku  <主件名>      可选。用于构图库挑子组(如含"吸盘"→吸盘组)、卖点候选过滤
-                  --kind main|detail|kaipin|sku
+                  --kind main|detail|kaipin|sku|replace
                                        默认 main。detail=详情图；kaipin=开品设计提案图；
-                                       sku=SKU 架类通用图(R3，仅支持架类品类，需 shelf-prompts.json 命中)
+                                       sku=SKU 架类通用图(R3，仅支持架类品类，需 shelf-prompts.json 命中)；
+                                       replace=产品替换换主体抽卡(main/detail/SKU三处共用同一份 prompt，
+                                       不分品类，--cat 对它不必传)
+                  产品替换(--kind replace)专用：
+                  --ref2 <参考图路径>  第二张图=场景/构图参考图(可跨品类，用于验证候选A：
+                                       参考图产品与白底图产品不同品类时是否会把参考图里的
+                                       收纳物画到白底图产品上)。--gen 时必填
                   开品(--kind kaipin)专用：
                   --tag  <贴纸标签>    迪士尼标签名（走 IP 融合那套主体锁）
                   --refB               表示有产品B参考图（走"两款碰撞"那套；与 --tag 同给=3张输入）
@@ -129,10 +136,14 @@ public final class PromptLab {
     public static void main(String[] argv) throws Exception {
         if (argv.length == 0) { usage(); return; }
         Args args = parse(argv);
-        // 开品不按品类走（它不查构图库、不查 ec-catalog），故 --cat 只对 main/detail 必填
-        if (!"kaipin".equals(args.kind()) && args.category().isBlank()) {
+        // 开品/产品替换不按品类走（开品不查构图库/ec-catalog；产品替换的 REPLACE_SUBJECT_PROMPT
+        // 是全品类通用常量），故 --cat 只对 main/detail/sku 必填
+        if (!"kaipin".equals(args.kind()) && !"replace".equals(args.kind()) && args.category().isBlank()) {
             usage();
-            throw new IllegalArgumentException("--cat 必填（--kind kaipin 除外）");
+            throw new IllegalArgumentException("--cat 必填（--kind kaipin/replace 除外）");
+        }
+        if ("replace".equals(args.kind()) && args.gen() && (args.ref2Path() == null || !new File(args.ref2Path()).isFile())) {
+            throw new IllegalArgumentException("--kind replace --gen 需要 --ref2 指向一张真实存在的参考图，当前: " + args.ref2Path());
         }
         // variant=both 时一张构图要出两张图（old+new），闸门按**实际出图张数**算，不是按 --n。
         int genShots = args.gen() ? args.n() * ("both".equals(args.variant()) ? 2 : 1) : 0;
@@ -156,8 +167,9 @@ public final class PromptLab {
             case "detail" -> buildDetailPrompts(args);
             case "kaipin" -> buildKaipinPrompts(args);
             case "sku"    -> buildSkuPrompts(args, templateService);
+            case "replace" -> buildReplacePrompts(args);
             default -> throw new IllegalArgumentException(
-                    "--kind 只支持 main / detail / kaipin / sku");
+                    "--kind 只支持 main / detail / kaipin / sku / replace");
         };
 
         if (!args.gen()) {
@@ -362,6 +374,42 @@ public final class PromptLab {
             dump(prompt, null);
             out.add(prompt);
             libSegs.add("");   // 详情图不走构图库，无可还原的裸注入段（--variant both 对 detail 无意义）
+        }
+        return out;
+    }
+
+    // ── 产品替换：反射读生产的 REPLACE_SUBJECT_PROMPT 常量 ──────────────────
+
+    /**
+     * 08.10 新增：验证"候选A"——产品替换主图/详情图/SKU图共用的 {@code REPLACE_SUBJECT_PROMPT}
+     * 明文要求"架子上摆放的锅盖、砧板等被收纳物必须照第二张(参考图)原样保留，改架在本款产品上"。
+     * 若参考图与白底图不是同品类（用户跨品类借构图很常见），这段话会指示模型把参考图里的
+     * 收纳物画到本款产品上——对应用户反馈"挂钩上挂着锅盖"。本方法只读常量，不重写任何文案。
+     */
+    private static List<String> buildReplacePrompts(Args args) throws Exception {
+        java.lang.reflect.Field f = FlowController.class.getDeclaredField("REPLACE_SUBJECT_PROMPT");
+        f.setAccessible(true);
+        String prompt = (String) f.get(null);
+
+        System.out.printf("%n[ROUTE ] replace(M21 换主体抽卡) / 主图+详情图+SKU图三处共用同一份 prompt%n");
+        System.out.printf("[REFS  ] #0=白底图%s  #1=参考图(场景/构图来源)%s%n",
+                args.whitePath() == null ? "(未传 --white)" : "=" + args.whitePath(),
+                args.ref2Path() == null ? "(未传 --ref2)" : "=" + args.ref2Path());
+        System.out.printf("[PROMPT 共 %d 字]%n", prompt.length());
+        boolean keepsStorageItems = prompt.contains("必须照第二张原样保留");
+        System.out.printf("  %s 明文要求「架子上摆放的锅盖、砧板等被收纳物必须照第二张原样保留」——"
+                + "参考图与白底图不同品类时会把参考图里的收纳物画到白底图产品上%n",
+                keepsStorageItems ? "⚠ 含" : "○ 不含");
+        System.out.println("  ── 全文 ──");
+        System.out.println(indent(prompt));
+
+        // 生产 genReplaceInto → imageGen.generateImageMulti 会经 enforceNoIntersectionPrompt 追加反穿模段，
+        // 本台同样套上，否则打印/出图的不是生产真 prompt。
+        String enforced = enforceNoIntersection(prompt);
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < args.n(); i++) {
+            out.add(enforced);   // 该常量与张数无关，每张都是同一份
+            libSegs.add("");     // replace kind 无构图库段
         }
         return out;
     }
@@ -576,11 +624,17 @@ public final class PromptLab {
         // --kind sku 走 toOldVariantSku（去掉四句结构落点），不套主图那套围栏/反穿模逻辑
         // ——generateSkuImage 的 R3 路径本来就不调 enforceNoIntersectionPrompt。
         boolean isSkuKind = "sku".equals(args.kind());
+        boolean isReplaceKind = "replace".equals(args.kind());
         record Shot(int planIdx, String variant, String prompt) {}
         List<Shot> queue = new ArrayList<>();
         for (int i = 0; i < prompts.size(); i++) {
             if ("both".equals(args.variant())) {
                 queue.add(new Shot(i, "new", prompts.get(i)));
+                if (isReplaceKind) {
+                    // replace kind 的 old/new 都是同一份 REPLACE_SUBJECT_PROMPT 常量（没有变体可比）——
+                    // --variant both 对它无意义，只出一张 new。
+                    continue;
+                }
                 String old = isSkuKind
                         ? toOldVariantSku(prompts.get(i))
                         : enforceNoIntersection(toOldVariant(prompts.get(i), libSegs.get(i)));
@@ -590,9 +644,16 @@ public final class PromptLab {
             }
         }
 
-        System.out.printf("%n[GEN   ] 真调 /v1/images/edits：%d 张, variant=%s, quality=low, refs=[白底图]%n"
+        // replace kind 需要两张参考图：白底图 + 场景/构图参考图(--ref2)，生产同款。
+        // generateImageMulti 走 enforceNoIntersectionPrompt 后按 quality=high 出图（1bd8a25 08.07 提档），
+        // 其余 kind 沿用本方法原有的 quality=low（离线台省成本用，与生产的 main/sku 档位不同，
+        // 只影响画质细节、不影响本次要验的结构/构图问题）。
+        List<String> replaceRefs = isReplaceKind ? List.of(args.whitePath(), args.ref2Path()) : null;
+
+        System.out.printf("%n[GEN   ] 真调 /v1/images/edits：%d 张, variant=%s, quality=%s, refs=%s%n"
                 + "         上游单张实测 80~150s；读超时不重试（同 host 换 key 只会把总等待乘以 key 数）%n",
-                queue.size(), args.variant());
+                queue.size(), args.variant(), isReplaceKind ? "high" : "low",
+                isReplaceKind ? "[白底图,参考图]" : "[白底图]");
         int ok = 0;
         for (int i = 0; i < queue.size(); i++) {
             Shot s = queue.get(i);
@@ -600,8 +661,10 @@ public final class PromptLab {
                     args.kind(), catLeaf, s.variant(), s.planIdx() + 1));
             long t0 = System.currentTimeMillis();
             try {
-                boolean r = agent.generateMulti(s.prompt(), List.of(args.whitePath()),
-                        args.whitePath(), out.getAbsolutePath(), "1:1", "low");
+                boolean r = isReplaceKind
+                        ? agent.generateMulti(s.prompt(), replaceRefs, args.whitePath(), out.getAbsolutePath(), "1:1")
+                        : agent.generateMulti(s.prompt(), List.of(args.whitePath()),
+                                args.whitePath(), out.getAbsolutePath(), "1:1", "low");
                 long ms = System.currentTimeMillis() - t0;
                 System.out.printf("  [%d/%d] %s  %.1fs  %s%n", i + 1, queue.size(),
                         r ? "OK  " : "FAIL", ms / 1000.0, out.getPath());
