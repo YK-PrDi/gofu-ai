@@ -97,12 +97,18 @@ function fileToB64(f) {
 }
 
 // M21：从文件名提尺寸(如 "30cm.jpg"→"30cm")，跟云端 extractSize 同一套规则，保证前后端 sizeKey 口径一致。
+// 08.11：裸数字兜底(原 /(?<!\d)(\d{2,3})(?!\d)/)删掉——它把文件名里任何2~3位数字都当尺寸，
+// 微信截图名"微信图片_20260717163649_1334_16.png"会被截出"163"/"16"这类假尺寸(08.09 记的"44cm"同源)，
+// 假尺寸再拿去 matchWhiteForItem 匹配白底图必然落空，比老实返回 null 更难排查。
+// 现在只认显式带 CM/厘米 的写法；提不到就返回 null，由调用方走「未知」兜底 + 云端按序回退。
 function extractSizeKey(name) {
   if (!name) return null
-  let m = name.match(/(\d{2,3})\s*(?:CM|cm|厘米)/)
+  const m = name.match(/(\d{2,3})\s*(?:CM|cm|厘米)/)
   if (m) return m[1] + 'cm'
-  m = name.match(/(?<!\d)(\d{2,3})(?!\d)/)
-  return m ? m[1] + 'cm' : null
+  // 裸数字只在它**构成整个主文件名**时才认(如 "30.jpg"/"40.png")：时间戳/流水号绝不会单独成名，
+  // 所以这条既保住"30.jpg"这种合法简写，又不会把 "..._1334_16.png" 里的片段当尺寸。
+  const bare = name.replace(/\.[^.]+$/, '').trim().match(/^(\d{2,3})$/)
+  return bare ? bare[1] + 'cm' : null
 }
 
 // M21：把 st.sku(平铺的sku参考图文件列表)按文件名尺寸分组，供 /start-sku 用。提不到尺寸的文件归入 '未知'。
@@ -610,7 +616,17 @@ async function pollSkuGacha(taskId) {
       if (t.status === 'error') throw new Error(t.error || `云端生图失败（已尝试${done}/${total}张，成功${succ}张）`)
       if (t.extra) prStore.skuGachaImages = t.extra
       prStore.skuPct = 100; prStore.skuGachaDone = true
-      prStore.skuMsg = '✓ SKU图抽卡完成，请每个尺寸勾选1张后确认。'; prStore.skuMsgType = 'ok'
+      // 08.11：云端 results 里的提示此前从不渲染(只看 phase)，导致"某张参考图缺席""白底图按序回退"
+      // 这类需要人工核对的情况用户完全看不到，只躺在云端日志里。有提示就跟成功文案一起显示。
+      // results 里既有"分组跳过/白底图回退/某张参考图缺席"这类需要人工核对的结论，也有逐张的
+      // "第N张替换失败"——后者 20 张失败就是 20 条，全铺出来会把提示区刷爆。只展示前 5 条，
+      // 其余折成计数；逐张失败本就有进度里的"成功X张"可看，不必条条列出。
+      const notes = (t.results || []).map((r) => r && r.message).filter(Boolean)
+      const shown = notes.slice(0, 5)
+      prStore.skuMsg = '✓ SKU图抽卡完成，请每个尺寸勾选1张后确认。'
+        + (shown.length ? '\n⚠ ' + shown.join('\n⚠ ') : '')
+        + (notes.length > shown.length ? `\n…另有 ${notes.length - shown.length} 条提示，详见云端日志` : '')
+      prStore.skuMsgType = notes.length ? 'warn' : 'ok'
       return
     }
   }
@@ -633,7 +649,13 @@ function skuRefsForGenerateLayout() {
     const g = skuGroups.value[0]
     const ref = g && prStore.skuPicked[g.sizeKey]
     if (!ref || !g.realSizes) return []
-    return g.realSizes.map((sizeKey) => ({ name: sizeKey, ref }))
+    // 08.11：白底图文件名提不到尺寸时 realSizes 只有一个假名"未知"。带着"未知"当尺寸发下去，
+    // 云端 attach-sku-images(DualTrackController:163 sizeOf) 同样提不到数字 → 走它的 166 行保护
+    // 放弃自动挂图并返回 note，结果一样挂不上，只是错误信息更绕。这里直接不带 name，语义更诚实：
+    // 抽卡产物照样进 context 候选池，SKU 图挂到方案 item 上由人工指定或走生成。
+    const real = g.realSizes.filter((s) => s && s !== '未知')
+    if (!real.length) return [{ ref }]
+    return real.map((sizeKey) => ({ name: sizeKey, ref }))
   }
   return Object.entries(prStore.skuPicked)
     .filter(([, ref]) => ref)
@@ -1077,9 +1099,12 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
 .cnt { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #606266; }
 .cnt-hint { color: #909399; font-size: 12px; }
 .phase { color: #909399; font-size: 13px; margin: 6px 0 0; }
-.msg { margin: 8px 0 0; font-size: 13px; }
+/* white-space:pre-line —— 抽卡完成时可能追加多条云端提示(每条一行)，<p> 默认会把 \n 挤成一行 */
+.msg { margin: 8px 0 0; font-size: 13px; white-space: pre-line; }
 .msg.ok { color: #67c23a; }
 .msg.err { color: #f56c6c; }
+/* 08.11 新增：完成但有需要人工核对的提示(白底图按序回退、某张参考图缺席)，橙色区别于纯成功的绿 */
+.msg.warn { color: #e6a23c; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin-top: 8px; }
 /* 点图=开大图(zoom-in),勾选只认左上角复选框 —— 两者不再抢同一次点击 */
 .cell { position: relative; cursor: zoom-in; border: 3px solid transparent; border-radius: 6px; overflow: hidden; aspect-ratio: 1; }

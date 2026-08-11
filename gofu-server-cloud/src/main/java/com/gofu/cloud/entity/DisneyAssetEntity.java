@@ -30,10 +30,23 @@ public class DisneyAssetEntity {
 
     /**
      * 素材大组（08.10 新增）：「迪士尼元素」/「中华元素」，供开品标签选择器分组展示
-     * （仿品类选择器：先选组，再选组内标签）。历史数据（导入脚本早期批次）没有这个字段，
-     * 建表时给默认值"迪士尼元素"兜底，不强制回填。
+     * （仿品类选择器：先选组，再选组内标签）。
+     *
+     * <p>⚠️ 必须写 {@code columnDefinition} 把 DEFAULT 打进 DDL，不能只靠 Java 侧初值。
+     * 08.11 事故：原来写的是 {@code @Column(nullable = false)} + Java 初值 "迪士尼元素"，
+     * Hibernate 对已有 501 行历史数据的表生成
+     * {@code alter table disney_asset add column asset_group varchar(32) not null}，
+     * SQLite 直接拒绝（<i>Cannot add a NOT NULL column with default value NULL</i>），
+     * ddl-auto:update 只打 warning 继续 → <b>列根本没建出来</b>，此后 /api/disney/list、
+     * /api/disney/tags-by-group、/api/disney/import 凡碰 asset_group 的语句全部
+     * "no such column" → HTTP 500（表现为"加载素材失败: 500"，迪士尼/中华元素都进不去）。
+     * Java 字段初值只在 new 对象时生效，管不到建表 DDL。
+     *
+     * <p>带 DEFAULT 的 ALTER 被 SQLite 接受，并把已有 501 行**自动回填**为"迪士尼元素"，
+     * 所以历史素材不需要重导，下次启动自动痊愈。
      */
-    @Column(name = "asset_group", nullable = false, length = 32)
+    @Column(name = "asset_group", nullable = false, length = 32,
+            columnDefinition = "varchar(32) default '迪士尼元素' not null")
     private String group = "迪士尼元素";
 
     /** 分类标签，即角色/系列名（如"米奇"、"冰雪奇缘"、"十二生肖"），组内的细分维度 */

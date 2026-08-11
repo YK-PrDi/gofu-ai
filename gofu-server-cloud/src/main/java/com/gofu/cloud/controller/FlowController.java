@@ -341,6 +341,12 @@ public class FlowController {
             record SkuGroup(String sizeKey, List<String> refImages, String whiteBg) {}
             List<SkuGroup> groups = new ArrayList<>();
             List<String> skippedSizes = new ArrayList<>();
+            List<String> unmatchedSizes = new ArrayList<>();   // 08.11：匹配不上但已按序回退的分组，只提示不拒绝
+            // 08.11：回退取图前先滤掉 null/空串——whiteImages 可能整体为 null(JSON 里显式 null 会盖掉字段初值，
+            // matchWhiteForItem 自己也做了 null 检查)，元素也可能是 null(该方法内部逐个 continue 跳过)。
+            // 不滤就会 NPE 或把 null 当白底图传下去，在 localizeWhite 里才炸，报错离现场很远。
+            List<String> usableWhites = new ArrayList<>();
+            if (whiteImages != null) for (String wImg : whiteImages) if (wImg != null && !wImg.isBlank()) usableWhites.add(wImg);
             for (Map<String, Object> g : rawGroups) {
                 String sizeKey = String.valueOf(g.getOrDefault("sizeKey", "")).trim();
                 if (sizeKey.isEmpty()) continue;
@@ -356,7 +362,23 @@ public class FlowController {
                 if (refImages.isEmpty()) { skippedSizes.add(sizeKey + "(无参考图)"); continue; }
                 // 按尺寸精确匹配白底图：复用现有 matchWhiteForItem 的尺寸/编码匹配规则，避免笛卡尔积乱配
                 String whiteBg = matchWhiteForItem(whiteImages, sizeKey, sizeKey);
-                if (whiteBg == null) { skippedSizes.add(sizeKey + "(未匹配到对应白底图)"); continue; }
+                // 08.11 兜底：匹配失败不再直接跳过。matchWhiteForItem 只认「文件名含主件码」或「30CM 这类
+                // 尺寸 token」，而白底图文件名**经常两者都不含**——实测微信截图名(微信图片_20260717163649_1334_16.png)
+                // 以及"一层/二层/三层"这类**按层数而非厘米数**分档的品类，都注定匹配不上；前端同源地把
+                // sizeKey 兜成"未知"(realSizeKeys)，于是 matchWhiteForItem("未知","未知") 两条路全不命中 → null。
+                // 旧行为是唯一分组被跳过 → groups 空 → 400「所有分组均无法匹配白底图」，用户完全没法用。
+                // 但「构图统一」模式(rawGroups 只有 1 组)下全部白底图本就是同一模具，**任取一张都对**，
+                // 压根不需要匹配；多分组时按序取第 wi 张也比整批失败强。故一律回退，只 warn 不拒绝。
+                if (whiteBg == null && !usableWhites.isEmpty()) {
+                    // 用「已成组数」当序号：第1个回退的分组取第1张，第2个取第2张…超出张数则钳到最后一张
+                    // （构图统一只有1组，永远取第1张；多分组且白底图不够时宁可复用也不整批失败）。
+                    int fbIdx = Math.min(groups.size(), usableWhites.size() - 1);
+                    whiteBg = usableWhites.get(fbIdx);
+                    unmatchedSizes.add(sizeKey);
+                    log.warn("[产品替换·SKU图] 分组「{}」按编码/尺寸匹配不到白底图(可用白底图{}张)，" +
+                            "按顺序回退取第{}张：{}", sizeKey, usableWhites.size(), fbIdx + 1, whiteBg);
+                }
+                if (whiteBg == null) { skippedSizes.add(sizeKey + "(context 里没有任何白底图)"); continue; }
                 groups.add(new SkuGroup(sizeKey, refImages, whiteBg));
             }
             if (groups.isEmpty())
@@ -369,6 +391,8 @@ public class FlowController {
             flowTasks.put(taskId, task);
             if (!skippedSizes.isEmpty())
                 task.addResult(Map.of("message", "以下尺寸分组已跳过：" + skippedSizes));
+            if (!unmatchedSizes.isEmpty())
+                task.addResult(Map.of("message", "以下分组按编码/尺寸匹配不到白底图，已按顺序回退取图（若白底图非同一模具请核对结果）：" + unmatchedSizes));
 
             imageGen.getExecutor().submit(() -> {
                 try {
@@ -429,20 +453,39 @@ public class FlowController {
     //   阴影不连续），原因是三轮定稿只管了"结构 1:1 复刻"和"构图/背景照搬"，没管两者衔接处——
     //   吸盘/卡扣/连接臂这类固定件既是第一张的结构（形状数量要照第一张），又要贴合第二张的墙面
     //   （接触关系要照第二张），是结构与场景的交界，之前两段谁都没提就被模型漏画。
+    //   08.10 再补一条「反向幻觉」：详情图实测出现第一张白底图根本没有的挂钩部件——跟吸盘悬空正好
+    //   反过来，不是漏画该有的接触关系，是把第二张（别款）局部结构泄漏进了产品本体。"逐个点数、
+    //   不得臆造"管的是"数量对不对"，没堵死"第一张没有这个部位，第二张有，模型照第二张补"这条路，
+    //   故加一句明确禁止：第一张没有的部位，第二张有也不画。
+    //   08.11 上面那条禁令**实测无效**（已在 v1.1.9 打包版里，用户仍反馈"原先没有锅盖增加了锅盖"、
+    //   "架类搭了花洒附件"）。真因不是禁令不够强，而是它跟【被收纳物】那段**直接矛盾**：那段无条件命令
+    //   模型把第二张的收纳物"改为架在本款产品的对应卡位/层板/接水盘上"——当本款根本没有能承载它的结构时
+    //   （白底图是挂钩、参考图是多层锅盖架），模型为服从这条指令**只能自己造一个承载结构**，于是"无中生有"。
+    //   这不是模型随机出错，是文字指令要求的行为。且矛盾双方里，要求"保留"的那段位置更靠前（第4段）、
+    //   禁令在最末段——按 08.02 起反复验证的顺序铁律，靠前的赢。
+    //   本次改法（属"删矛盾"而非"加约束"，U 块统计：前者一直有效、后者一次没成功）：
+    //   ① 给收纳物段加**品类前提**，逐个判断本款有无承载结构，没有就不画、并明令不许为此加部件；
+    //   ② 把那条无效末段禁令**上移合并**进【产品本体只看第一张】，让本体约束排在描述第二张之前。
     private static final String REPLACE_SUBJECT_PROMPT =
             "参考图共两张：第一张是**本款产品的白底图**，第二张是一张成品场景图（其中的产品是**另一款**，但场景与构图要照它画）。\n"
             + "【产品本体只看第一张】画面里的产品必须是第一张白底图里的那一个产品本身，"
             + "外形、结构、层数/格数、部件形状与数量、颜色、材质、比例一律 1:1 复刻第一张："
             + "成排重复的部件（挂钩/卡位/杆件/分格）对着第一张逐个点数、分毫不差；"
             + "成对部件左右对称（高度相同、角度镜像、长度一致）；不得改结构、不得增减部件、不得臆造第一张上没有的细节。\n"
+            + "**第一张上没有的部位、结构或配件（挂钩、卡槽、把手、层板、托盘等），即使第二张对应位置有，也绝对不能画出来**；"
+            + "本款有没有某个部位，**只以第一张为唯一依据**，不能因为第二张有就替本款\"补\"上去。\n"
             + "【第二张·除了架体结构以外全部照搬】请完整保留第二张的：构图布局、主体在画面中的位置与占画面比例、"
             + "镜头角度与俯仰、以及画面里的文字块位置——这些一概不要改。\n"
             + "【背景必须照第二张·严禁纯白】背景、场景、台面与墙面的材质与颜色、环境道具、光影氛围**全部照第二张原样画**，"
             + "这是一张**有真实使用场景的成品图**，不是白底图。**严禁**把背景画成纯白、纯色、渐变或影棚无缝底，"
             + "也不要另换成别的场景——第一张只提供产品本体，它的白色背景与本次背景无关、不要当成目标底色。\n"
-            + "**尤其是架子上摆放的锅盖、砧板、勺子等被收纳物，以及场景里的其它道具，必须照第二张原样保留**"
-            + "（数量、种类、颜色、摆放手法、在画面中的位置都跟着第二张），只是它们现在改为架在**本款产品**的对应卡位/层板/接水盘上，"
-            + "接触与遮挡关系按本款产品的真实结构来画。**不要把它们删掉、也不要减少数量**——空架子不是本次要的结果。\n"
+            + "【被收纳物·以本款结构装得下为前提】第二张里架子上摆放的锅盖、砧板、勺子等被收纳物，以及场景里的其它道具，"
+            + "**逐个先判断本款产品有没有能承载它的真实结构**（对应的卡位、层板、挂杆、接水盘）：\n"
+            + "· 本款**有**对应承载结构 → 照第二张原样保留（数量、种类、颜色、摆放手法、在画面中的位置都跟着第二张），"
+            + "改为架在本款的该结构上，接触与遮挡关系按本款的真实结构画；\n"
+            + "· 本款**没有**对应承载结构（例如本款是挂钩而第二张是多层锅盖架）→ **直接不画这件收纳物**，"
+            + "**绝对不允许**为了摆放它而给本款添加卡位、层板、挂杆、托盘或任何第一张上没有的部件。"
+            + "此时宁可画成没有收纳物的干净场景，也不能改本款的结构——**本款结构的完整性高于场景的丰富度**。\n"
             + "【唯一不可照搬的：第二张那款架子自己的结构】它的层数、杆件走向、卡槽样式、托盘形状、品牌标识与本次无关，"
             + "本款该是什么结构就画什么结构、不迁就它的轮廓；但本款的位置、占画面比例、朝向仍按第二张摆。"
             + "结构上与第一张冲突时，无条件以第一张为准。\n"
@@ -462,6 +505,12 @@ public class FlowController {
         void writeSlot(int idx, String key);
         /** 收尾：compact 掉未出的槛位，返回最终成功张数。 */
         int finishAndCount();
+        /**
+         * 08.11：在预分配槛位之外**追加**一张（补生用）。不能复用 writeSlot——主图/详情图那两个
+         * 落在 context 的定长 List、SKU图落在定长 String[]，写超出初始 count 的下标会越界或被
+         * 静默丢弃。故各实现自己扩容。追加的图排在候选池末尾，finishAndCount 的 compact 不受影响。
+         */
+        void appendSlot(String key);
     }
 
     private ReplaceSink mainImagesSink(ProductContext ctx) {
@@ -475,6 +524,10 @@ public class FlowController {
                 contextService.save(ctx);
             }
             public void writeSlot(int idx, String key) { streamMainSlot(ctx, idx, key); }
+            public void appendSlot(String key) {
+                synchronized (ctx) { ctx.getVisual().getMainImages().add(key); }
+                contextService.save(ctx);
+            }
             public int finishAndCount() {
                 int okCount;
                 synchronized (ctx) {
@@ -499,6 +552,10 @@ public class FlowController {
                 contextService.save(ctx);
             }
             public void writeSlot(int idx, String key) { streamDetailSlot(ctx, idx, key); }
+            public void appendSlot(String key) {
+                synchronized (ctx) { ctx.getVisual().getDetailImages().add(key); }
+                contextService.save(ctx);
+            }
             public int finishAndCount() {
                 int okCount;
                 synchronized (ctx) {
@@ -517,6 +574,7 @@ public class FlowController {
         return new ReplaceSink() {
             public void initSlots(int count) { task.initExtraSlot(sizeKey, count); }
             public void writeSlot(int idx, String key) { task.setExtraSlot(sizeKey, idx, key); }
+            public void appendSlot(String key) { task.appendExtraSlot(sizeKey, key); }
             public int finishAndCount() { return task.countExtraSlotFilled(sizeKey); }
         };
     }
@@ -556,20 +614,51 @@ public class FlowController {
         int[] perWhite = new int[w];
         for (int i = 0; i < w; i++) perWhite[i] = wBase + (i < wExtra ? 1 : 0);
 
+        // 08.10 修复：单份 wCount < n（参考图张数）时，若「+1」份额总是分给固定的前几个索引
+        // （原来的 ri < extra），排在后面的参考图在这一份里份额恒为 0——若所有白底图的 wCount
+        // 都小于 n，这些参考图在整批里份额永远是 0，一次都不会被抽中生图，且不计入失败（sink 只统计
+        // 抽到的槛位），实测复现为"某张参考图的构图/局部特写从未出现在候选池"、日志却显示"全部成功"。
+        // 用全局滚动游标 refCursor 让「+1」份额按环形轮转分给不同参考图：只要 count>=n，
+        // 各份的滚动窗口首尾相接绕满一圈，保证每张参考图至少被分到 1 份。
+        //
+        // ⚠️ 08.11 修正上面这句的适用范围：环形轮转只保证**分配**不为 0，保证不了**产出**不为 0。
+        // 用户实测 6 张参考图抽 20 张仍出现"一张只出现2次、一张完全没出现"——按下面的分配算法
+        // 每张应得 3~4 份（模拟验证 w=1/2/3/6 全是 [4,4,3,3,3,3]，最小值 3，不存在 0），
+        // 所以那张"没出现"的参考图是**分到了 3 份、3 份全部生图失败**：失败的槛位保持 null，
+        // finishAndCount 直接 compact 掉，日志只报"目标20张→成功17张"看着正常，那张参考图的构图
+        // 却从候选池里彻底消失。故本次加两件事：① refAssigned/refOk 逐张报账让它可见；
+        // ② 产出为 0 的参考图用剩余额度各补生 1 张，补不出来就明确报给前端，不再静默。
+        if (count < n) log.warn("[{}] 目标张数({})少于参考图张数({}), 无法保证每张参考图都被抽到，建议提高张数或减少参考图",
+                logTag, count, n);
+
         // 预分配 count 个 null 槛，逐张完成即写（前端逐张可见），末尾 compact 掉未出的
         sink.initSlots(count);
 
         String[] keys = new String[count];
+        // 08.11：按参考图分别统计"分到几张/成了几张"。此前只统计总成功数，某张参考图分到的 3 张
+        // **全部失败**时日志显示"目标20张→成功17张"看着正常，但那张参考图的构图 0 次出现在候选池，
+        // 从产出上完全消失（实测 6 张参考图抽 20 张：一张只出现2次、一张完全没出现）。
+        // 环形轮转只保证**分配**不为 0，保证不了**产出**不为 0——两者必须分开统计才看得见。
+        java.util.concurrent.atomic.AtomicInteger[] refAssigned = new java.util.concurrent.atomic.AtomicInteger[n];
+        java.util.concurrent.atomic.AtomicInteger[] refOk = new java.util.concurrent.atomic.AtomicInteger[n];
+        // 补生时要用该参考图原本配对过的白底图，多白底图(多SKU)场景下不能一律取第0张
+        String[] refPairedWhite = new String[n];
+        for (int i = 0; i < n; i++) { refAssigned[i] = new java.util.concurrent.atomic.AtomicInteger(); refOk[i] = new java.util.concurrent.atomic.AtomicInteger(); }
         List<java.util.concurrent.CompletableFuture<Void>> futures = new ArrayList<>();
         int slot = 0;
+        int refCursor = 0;
         for (int wi = 0; wi < w; wi++) {
             final String white = localWhites.get(wi);
             int wCount = perWhite[wi];
             if (wCount <= 0) continue;
             int base = wCount / n, extra = wCount % n;
-            for (int ri = 0; ri < n; ri++) {
+            for (int off = 0; off < n; off++) {
+                int ri = (refCursor + off) % n;
                 final String refLocal = localRefs.get(ri);
-                int refCount = base + (ri < extra ? 1 : 0);
+                int refCount = base + (off < extra ? 1 : 0);
+                refAssigned[ri].addAndGet(refCount);
+                if (refCount > 0 && refPairedWhite[ri] == null) refPairedWhite[ri] = white;
+                final int riFinal = ri;
                 for (int k = 0; k < refCount; k++) {
                     final int idx = slot++;
                     futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
@@ -585,8 +674,10 @@ public class FlowController {
                                     keys[idx] = uploadIfCos(out);
                                     sink.writeSlot(idx, keys[idx]);
                                     task.incrementSuccess();
+                                    refOk[riFinal].incrementAndGet();
                                 } else {
-                                    task.addResult(Map.of("message", logTag + " 第 " + (idx + 1) + " 张替换失败"));
+                                    task.addResult(Map.of("message", logTag + " 第 " + (idx + 1) + " 张替换失败"
+                                            + "（参考图#" + (riFinal + 1) + "）"));
                                 }
                             } finally { GEN_CONC.release(); }
                         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
@@ -597,11 +688,59 @@ public class FlowController {
                     }, imageGen.getExecutor()));
                 }
             }
+            refCursor = (refCursor + extra) % n;   // 下一张白底图的「+1」份额从这里接续轮转，不重复偏袒同几个索引
         }
         java.util.concurrent.CompletableFuture.allOf(futures.toArray(new java.util.concurrent.CompletableFuture[0])).join();
 
         int okCount = sink.finishAndCount();
-        log.info("[{}] 白底{}张 参考图{}张 目标{}张 → 成功{}张", logTag, w, n, count, okCount);
+        // 08.11：逐张参考图报账，让"某张参考图从产出里消失"直接可见，不再被总数掩盖
+        StringBuilder per = new StringBuilder();
+        List<Integer> zeroRefs = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            per.append(" #").append(i + 1).append("=").append(refOk[i].get()).append("/").append(refAssigned[i].get());
+            if (refAssigned[i].get() > 0 && refOk[i].get() == 0) zeroRefs.add(i);
+        }
+        log.info("[{}] 白底{}张 参考图{}张 目标{}张 → 成功{}张；各参考图成功/分配:{}",
+                logTag, w, n, count, okCount, per);
+
+        // 某张参考图分到了份额却一张都没成 → 它的构图在候选池里彻底缺席，给它补生 1 张（每张最多补 1 次）。
+        // 两道闸，避免上游整体故障时白烧额度：
+        //   ① okCount == 0 不补——一张都没成说明是上游/网络整体挂了（额度耗尽、baseUrl 不可达、
+        //      白底图本身有问题），不是这张参考图的个别问题，再补只是重复烧钱。有成功的才证明链路是通的。
+        //   ② 缺席数 == n 不补——全部参考图都零产出，同样是整体故障而非个别问题。
+        // 这两条也让"20张全失败还要再补6张"这种最坏情况不会发生。
+        boolean refillWorth = okCount > 0 && zeroRefs.size() < n;
+        if (!zeroRefs.isEmpty() && !refillWorth)
+            log.warn("[{}] {}张参考图产出为0(索引{})，但成功{}张/共{}张参考图 → 判定为上游整体故障，不补生（避免白烧额度）",
+                    logTag, zeroRefs.size(), zeroRefs, okCount, n);
+        if (!zeroRefs.isEmpty() && refillWorth && !task.isCancelled()) {
+            log.warn("[{}] {}张参考图产出为0(索引{})，尝试各补生1张", logTag, zeroRefs.size(), zeroRefs);
+            int refillNo = 0;
+            for (int ri : zeroRefs) {
+                if (task.isCancelled()) break;
+                task.setCurrentProduct(logTag + " 补生缺席参考图 " + (++refillNo) + "/" + zeroRefs.size());
+                String out = new File(tmpOut, "rep-refill-" + ri + ".jpg").getAbsolutePath();
+                String whiteForRefill = refPairedWhite[ri] != null ? refPairedWhite[ri] : localWhites.get(0);
+                boolean ok = false;
+                try {
+                    GEN_CONC.acquire();
+                    try {
+                        ok = genWithRetry(REPLACE_SUBJECT_PROMPT,
+                                List.of(whiteForRefill, localRefs.get(ri)), whiteForRefill, out, aspect, 2);
+                    } finally { GEN_CONC.release(); }
+                } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                catch (Exception e) { log.warn("[{}] 参考图#{} 补生异常: {}", logTag, ri + 1, e.getMessage()); }
+                if (ok) {
+                    sink.appendSlot(uploadIfCos(out));
+                    refOk[ri].incrementAndGet();
+                    okCount++;
+                    log.info("[{}] 参考图#{} 补生成功", logTag, ri + 1);
+                } else {
+                    task.addResult(Map.of("message", logTag + " 参考图#" + (ri + 1)
+                            + " 连续失败，该张参考图的构图未进入候选池（可单独重试该参考图）"));
+                }
+            }
+        }
         if (okCount == 0) throw new RuntimeException(logTag + "全部失败（共 " + count + " 张，成功 0 张）");
     }
 

@@ -62,6 +62,18 @@ public class GenerationTask {
         if (arr != null && idx >= 0 && idx < arr.length) arr[idx] = key;
     }
 
+    /**
+     * 08.11：在预分配长度之外**追加**一张（补生用）。数组定长，setExtraSlot 越界会静默丢弃，
+     * 故这里扩容一格再写——某张参考图分到的份额全部失败时，用它把补生出来的图塞进候选池。
+     */
+    public synchronized void appendExtraSlot(String sizeKey, String key) {
+        String[] arr = extraSlots.get(sizeKey);
+        if (arr == null) { extraSlots.put(sizeKey, new String[]{key}); return; }
+        String[] grown = java.util.Arrays.copyOf(arr, arr.length + 1);
+        grown[arr.length] = key;
+        extraSlots.put(sizeKey, grown);
+    }
+
     /** M21：候选池快照(sizeKey → 已出的候选图key列表，跳过未出的null槽)，供前端轮询逐张展示。 */
     public Map<String, List<String>> getExtraSlotsSnapshot() {
         Map<String, List<String>> out = new LinkedHashMap<>();

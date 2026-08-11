@@ -38,7 +38,14 @@ export const useProductReplaceStore = defineStore('productReplace', {
     skuGachaImages: {},  // { [sizeKey]: [候选图key,...] }
     // 08.09：挂钩类"构图统一"开关——同一模具不同长度，只需1张图复用到全部尺寸，不必每尺寸各自抽卡。
     // 勾选后 skuGroups 合并成单组只跑1次抽卡，选中结果映射到全部真实尺寸(见 skuRefsForGenerateLayout)。
-    skuUnified: false,
+    // 08.10 默认改为勾选：不勾选时尺寸分组从SKU参考图文件名提取(groupSkuBySize)，实测被"微信图片_
+    // 2026-08-09_111545_418.jpg"这类无尺寸信息的文件名坑过(抠出假尺寸44cm，匹配不到白底图直接400)。
+    // ⚠️ 08.11 更正：改默认值**治不了**那个 400。勾选后尺寸清单确实换成从白底图文件名取，但用的是
+    // 同一个 extractSizeKey，白底图同样是微信截图名时照样得到"未知"，且勾选后只有一个分组——这唯一
+    // 分组一被跳过就必然 400，比不勾选(有尺寸的分组还能各自跑)更脆。真因是云端 matchWhiteForItem
+    // 匹配不上就整批拒绝，已在 FlowController 改为按序回退兜底；extractSizeKey 也删了裸数字兜底
+    // (它才是"假尺寸44cm"的来源)。默认值保持勾选：对挂钩类同模具场景本就合理，不是为绕 bug 而留。
+    skuUnified: true,
     // 批量状态(白底/参考图 base64 太大不存,切页回来 pending 行需重选文件夹)
     batchItems: [],   // [{shopName,productName,status,profile,warnReason,contextId,cloudTaskId,pct,phase,gachaDone,picked,gachaImages,chainLog,refsCount,whiteCount}]
     batchCurIdx: -1,
@@ -61,7 +68,7 @@ export const useProductReplaceStore = defineStore('productReplace', {
       this.skuCloudTaskId = ''; this.skuPct = 0; this.skuPhase = ''
       this.skuMsg = ''; this.skuMsgType = ''; this.skuGachaDone = false
       this.skuPicked = {}; this.skuGachaImages = {}
-      this.skuUnified = false
+      this.skuUnified = true
       useContextStore().releaseOwner('product-replace')
     },
     syncBatchItem(idx, item) {
