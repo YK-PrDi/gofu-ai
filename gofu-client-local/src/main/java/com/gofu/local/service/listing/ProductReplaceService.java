@@ -95,6 +95,27 @@ public class ProductReplaceService {
                 pg.contextId = contextId;
                 pg.recognized = rec;   // {contextId,category,productName,skus,warnings} 供下游 generate-layout
 
+                // 1.5) 08.12 前置校验：快麦一个编码都没反推到 → 后面 generate-layout 必定出 0 个方案
+                //   （StyleImportService.generatePlansAndTitle 里 `if (!mainSkus.isEmpty())` 才发请求，
+                //   空则 itemCount 恒 0，前端报"快麦未找到对应商品编码，无法生成SKU方案"）。
+                //   **必须拦在这里**：下面第 3 步一调云端 replace-mains，count 张图就开始烧了，
+                //   而这条失败在识别段结束时就已经注定。原来的检查在前端链路第②步、即抽卡全部烧完之后
+                //   才报，用户白花一整批额度换一句"编码没找到"（08.12 用户反馈）。
+                //   注意：不能只在前端拦——云端抽卡是在 pg.done=true **之前**启动的，前端拿到识别结果时
+                //   图已经在生成了，前端拦一张都省不下来。
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> recSkus = (List<Map<String, Object>>) rec.getOrDefault("skus", List.of());
+                if (recSkus == null || recSkus.isEmpty()) {
+                    @SuppressWarnings("unchecked")
+                    List<Object> recWarns = (List<Object>) rec.getOrDefault("warnings", List.of());
+                    String extra = (recWarns == null || recWarns.isEmpty()) ? ""
+                            : "\n识别阶段提示：" + recWarns.stream().map(String::valueOf)
+                                    .collect(java.util.stream.Collectors.joining("；"));
+                    throw new IllegalStateException(
+                            "快麦未反推到任何商品编码，SKU方案必定生成失败，已在生图前中断（本次未消耗生图额度）。"
+                            + "请在快麦ERP补齐该商品的白底图/编码后重试，或到单品页手动选品上新。" + extra);
+                }
+
                 // 2) 上传参考图 → 云端 ref（不进 context，仅当 replace-mains 的 refImages 透传）
                 pg.phase = "上传参考图到云端 (共" + refImgs.size() + "张)…"; pg.pct = 35;
                 List<String> refKeys = uploadImages(refImgs, "[产品替换]");

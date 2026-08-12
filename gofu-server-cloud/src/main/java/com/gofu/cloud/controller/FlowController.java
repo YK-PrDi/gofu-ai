@@ -338,7 +338,8 @@ public class FlowController {
             int countPerGroup = body.get("count") instanceof Number n ? Math.max(1, n.intValue()) : 20;
 
             List<String> whiteImages = ctx.getVisual().getWhiteImages();
-            record SkuGroup(String sizeKey, List<String> refImages, String whiteBg) {}
+            // bannerText：08.12 新增，底部信息栏文案（"单个装 | 双层 | 产品尺寸：…"），为空则不画信息栏
+            record SkuGroup(String sizeKey, List<String> refImages, String whiteBg, String bannerText) {}
             List<SkuGroup> groups = new ArrayList<>();
             List<String> skippedSizes = new ArrayList<>();
             List<String> unmatchedSizes = new ArrayList<>();   // 08.11：匹配不上但已按序回退的分组，只提示不拒绝
@@ -347,6 +348,18 @@ public class FlowController {
             // 不滤就会 NPE 或把 null 当白底图传下去，在 localizeWhite 里才炸，报错离现场很远。
             List<String> usableWhites = new ArrayList<>();
             if (whiteImages != null) for (String wImg : whiteImages) if (wImg != null && !wImg.isBlank()) usableWhites.add(wImg);
+
+            // 08.12：架类 SKU 图统一构图。用户没传 SKU 参考图时，用仓库里那张固定模板当第二张参考图
+            //   （assets/shelf-ref/_通用SKU构图/架类SKU统一构图.png：厨房台面场景、45°正侧、左上 GOFU、
+            //   底部胶囊信息栏）。传了就仍用用户自己的——用户 08.12 明确"传了就用用户的，没传才用模板"。
+            //   只对架类生效：花洒走贴图合成那条路，不该被这个构图套住。
+            boolean shelfCat = isStructuralRigidCategory(ctx.getCategory());
+            String unifiedSkuRef = null;
+            if (shelfCat) {
+                File tpl = templateService.assetByPath("shelf-ref/_通用SKU构图/架类SKU统一构图.png");
+                if (tpl != null && tpl.isFile()) unifiedSkuRef = tpl.getAbsolutePath();
+                else log.warn("[产品替换·SKU图] 架类统一构图模板缺失(assets/shelf-ref/_通用SKU构图/架类SKU统一构图.png)，回退用用户参考图");
+            }
             for (Map<String, Object> g : rawGroups) {
                 String sizeKey = String.valueOf(g.getOrDefault("sizeKey", "")).trim();
                 if (sizeKey.isEmpty()) continue;
@@ -358,6 +371,11 @@ public class FlowController {
                         String local = localizeWhite(r);
                         if (local != null) refImages.add(local);
                     } else refImages.add(r);
+                }
+                // 08.12：架类没传 SKU 参考图时不再跳过，改用统一构图模板兜底（"没传才用模板"）
+                if (refImages.isEmpty() && unifiedSkuRef != null) {
+                    refImages.add(unifiedSkuRef);
+                    log.info("[产品替换·SKU图] 分组「{}」未传参考图 → 用架类统一构图模板", sizeKey);
                 }
                 if (refImages.isEmpty()) { skippedSizes.add(sizeKey + "(无参考图)"); continue; }
                 // 按尺寸精确匹配白底图：复用现有 matchWhiteForItem 的尺寸/编码匹配规则，避免笛卡尔积乱配
@@ -379,7 +397,9 @@ public class FlowController {
                             "按顺序回退取第{}张：{}", sizeKey, usableWhites.size(), fbIdx + 1, whiteBg);
                 }
                 if (whiteBg == null) { skippedSizes.add(sizeKey + "(context 里没有任何白底图)"); continue; }
-                groups.add(new SkuGroup(sizeKey, refImages, whiteBg));
+                // 底栏只给架类画（花洒走贴图合成那条路，版式不同，别硬套）
+                groups.add(new SkuGroup(sizeKey, refImages, whiteBg,
+                        shelfCat ? buildSkuBannerText(ctx, sizeKey) : ""));
             }
             if (groups.isEmpty())
                 return ResponseEntity.badRequest().body(Map.of("error", "所有分组均无法匹配白底图或参考图，跳过原因：" + skippedSizes));
@@ -401,7 +421,8 @@ public class FlowController {
                         groupFutures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
                             try {
                                 genReplaceInto(g.refImages(), List.of(g.whiteBg()), countPerGroup, task,
-                                        extraSlotSink(task, g.sizeKey()), "产品替换·SKU图[" + g.sizeKey() + "]");
+                                        extraSlotSink(task, g.sizeKey()), "产品替换·SKU图[" + g.sizeKey() + "]",
+                                        g.bannerText());
                             } catch (Exception e) {
                                 log.error("[产品替换·SKU图] 分组「{}」失败: {}", g.sizeKey(), e.getMessage(), e);
                                 task.addResult(Map.of("message", "SKU图分组「" + g.sizeKey() + "」失败：" + e.getMessage()));
@@ -589,6 +610,15 @@ public class FlowController {
      */
     private void genReplaceInto(List<String> refImages, List<String> whiteBgs, int count, GenerationTask task,
                                 ReplaceSink sink, String logTag) {
+        genReplaceInto(refImages, whiteBgs, count, task, sink, logTag, "");
+    }
+
+    /**
+     * @param bannerText 08.12：非空时在 prompt 末尾追加"底部信息栏"要求（架类 SKU 图专用）。
+     *                   主图/详情图传空串，行为与改动前完全一致。
+     */
+    private void genReplaceInto(List<String> refImages, List<String> whiteBgs, int count, GenerationTask task,
+                                ReplaceSink sink, String logTag, String bannerText) {
         List<String> localWhites = new ArrayList<>();
         for (String w : whiteBgs) {
             String lw = localizeWhite(w);
@@ -631,6 +661,25 @@ public class FlowController {
         if (count < n) log.warn("[{}] 目标张数({})少于参考图张数({}), 无法保证每张参考图都被抽到，建议提高张数或减少参考图",
                 logTag, count, n);
 
+        // 08.12：架类 SKU 图的底部信息栏。三格文案里**只有尺寸交给模型从白底图上读**——白底图本身
+        //   印着工程标注（30cm 总高、18cm、13.5cm…），是唯一数据源（快麦 ERP 不返回长宽高，已核实）。
+        //   件数/层数由 buildSkuBannerText 在 Java 侧算好传进来，不让模型猜。
+        //   ⚠️ 已知风险（用户 08.12 知情后选择"让 AI 一起画"）：gpt-image 类模型画中文与数字容易糊
+        //   （"单个装"成似字非字、140mm 画成 14Omm、每张位置字号飘）。若实测糊了，改法是把这段
+        //   拆成"AI 只出产品+场景"+"ShowerCompositor 后期画信息栏"（那边已有底部通栏与 drawString 能力），
+        //   构图与 prompt 其余部分不用重做——故此处单独成段、可整段摘除。
+        final String prompt = bannerText == null || bannerText.isBlank() ? REPLACE_SUBJECT_PROMPT
+                : REPLACE_SUBJECT_PROMPT + "\n"
+                + "【底部信息栏·照第二张的版式画】画面底部居中画一条**白色圆角胶囊状信息条**（半透明白底、四角圆润），"
+                + "位置、宽度、高度、圆角弧度、字号比例都照第二张参考图底部那条来，内容分三格、用细竖线分隔：\n"
+                + "· 第一格与第二格照抄这行文字，逐字不改：**" + bannerText + "**\n"
+                + "· 第三格写「产品尺寸：」后跟长*宽*高，**数值必须从第一张白底图上已经印着的工程标注里读出来**"
+                + "（那张图上有带箭头的标注线和 cm 数字，取其中的总长、总宽、总高三个整体尺寸，不要取局部小尺寸），"
+                + "把 cm 换算成 mm（如 30cm→300mm），写成 `140mm*180mm*300mm` 这种格式。\n"
+                + "· 信息栏里的**每个汉字与数字都必须清晰、笔画完整、可读**，不得出现残缺、变形、似字非字的字形；"
+                + "数字不得写错位（mm 不要写成 nm/rnm）。文字水平排列、基线对齐、不倾斜、不重叠。\n"
+                + "· 除这条信息栏和第二张左上角那个品牌标识外，画面里**不要再添加任何其它文字、水印或标签**。";
+
         // 预分配 count 个 null 槛，逐张完成即写（前端逐张可见），末尾 compact 掉未出的
         sink.initSlots(count);
 
@@ -670,7 +719,7 @@ public class FlowController {
                                 task.setCurrentProduct(logTag + " " + (idx + 1) + "/" + count);
                                 String out = new File(tmpOut, "rep-" + idx + ".jpg").getAbsolutePath();
                                 List<String> refs = List.of(white, refLocal);   // [白底产品, 参考图]
-                                if (genWithRetry(REPLACE_SUBJECT_PROMPT, refs, white, out, aspect, 2)) {
+                                if (genWithRetry(prompt, refs, white, out, aspect, 2)) {
                                     keys[idx] = uploadIfCos(out);
                                     sink.writeSlot(idx, keys[idx]);
                                     task.incrementSuccess();
@@ -725,7 +774,7 @@ public class FlowController {
                 try {
                     GEN_CONC.acquire();
                     try {
-                        ok = genWithRetry(REPLACE_SUBJECT_PROMPT,
+                        ok = genWithRetry(prompt,
                                 List.of(whiteForRefill, localRefs.get(ri)), whiteForRefill, out, aspect, 2);
                     } finally { GEN_CONC.release(); }
                 } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
@@ -2515,6 +2564,79 @@ public class FlowController {
      * (#8) 按 SKU 主件从白底图池挑对应那张：优先 itemCode 主件段命中文件名，再退化到尺寸 token(如"30CM")。
      * 命中返回该白底 ref；匹配不到返回 null(调用方再回退池首张)。防止不同尺寸 SKU 共用同一张白底。
      */
+    /**
+     * 08.12：架类 SKU 图底部信息栏文案（对齐用户给的统一构图模板：{@code 单个装 | 双层 | 产品尺寸：140mm*180mm*300mm}）。
+     *
+     * <p>三格各自的来源：
+     * <ul>
+     *   <li><b>件数</b>——从 {@link SkuItem#getMainQty()} 推（1=单个装、2=两件装…）。取不到按单个装。</li>
+     *   <li><b>层数/规格</b>——从 SKU 编码或规格名里的层数词提（"二层"→双层、"三层"→三层）。
+     *       <b>提不到时按用户 08.12 的要求兜底成产品名</b>（注意是产品名不是编码，故优先
+     *       {@code skuDisplayName}/{@code spec1}，最后才退到编码并剥掉 GF- 这类前缀）。</li>
+     *   <li><b>尺寸</b>——不在这里算。白底图上已印着工程标注（30cm/18cm/13.5cm…），由 prompt 让模型
+     *       从第一张白底图读出长*宽*高照抄进信息栏（用户 08.12 选定"白底图上的标注(AI识别)"）。
+     *       快麦 ERP 接口不返回长宽高，已核实（KuaimaiService 无 length/width/height 字段），故没有第二数据源。</li>
+     * </ul>
+     *
+     * @param sizeKey 该分组的尺寸键（前端按文件名/白底图推的，可能是"未知"）
+     * @return 形如 {@code 单个装 | 双层} 的前两格；尺寸那格由 prompt 补，这里不拼
+     */
+    private String buildSkuBannerText(ProductContext ctx, String sizeKey) {
+        String qtyPart = "单个装";
+        String specPart = "";
+        try {
+            var st = ctx.getStructure();
+            var plans = st == null ? null : st.getPlans();
+            int pi = st == null ? 0 : Math.max(0, st.getSelectedPlanIndex());
+            List<com.gofu.shared.context.SkuItem> items =
+                    (plans != null && pi < plans.size()) ? plans.get(pi).getItems() : null;
+            com.gofu.shared.context.SkuItem hit = null;
+            if (items != null && !items.isEmpty()) {
+                // 按 sizeKey 找对应 item（编码/规格/显示名任一含它即算）；找不到就用第一个
+                if (sizeKey != null && !sizeKey.isBlank() && !"未知".equals(sizeKey)) {
+                    String k = sizeKey.toUpperCase();
+                    for (var it : items) {
+                        String hay = ((it.getItemCode() == null ? "" : it.getItemCode()) + "|"
+                                + (it.getSpec1() == null ? "" : it.getSpec1()) + "|"
+                                + (it.getSkuDisplayName() == null ? "" : it.getSkuDisplayName())).toUpperCase();
+                        if (hay.contains(k)) { hit = it; break; }
+                    }
+                }
+                if (hit == null) hit = items.get(0);
+            }
+            if (hit != null) {
+                int q = hit.getMainQty() <= 0 ? 1 : hit.getMainQty();
+                qtyPart = q <= 1 ? "单个装" : (q == 2 ? "两件装" : q + "件装");
+                String src = String.join("|",
+                        hit.getSkuDisplayName() == null ? "" : hit.getSkuDisplayName(),
+                        hit.getSpec1() == null ? "" : hit.getSpec1(),
+                        hit.getItemCode() == null ? "" : hit.getItemCode());
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("(一层|二层|三层|四层|五层|单层|双层|多层)").matcher(src);
+                if (m.find()) {
+                    String lv = m.group(1);
+                    specPart = switch (lv) {
+                        case "一层", "单层" -> "单层";
+                        case "二层" -> "双层";
+                        default -> lv;
+                    };
+                } else {
+                    // 兜底成**产品名**（用户明确"不是产品编码"）：优先营销显示名/规格名
+                    String nm = hit.getSkuDisplayName();
+                    if (nm == null || nm.isBlank()) nm = hit.getSpec1();
+                    if (nm == null || nm.isBlank()) nm = hit.getName();
+                    if ((nm == null || nm.isBlank()) && hit.getItemCode() != null)
+                        // 实在只有编码时剥掉 GF- 前缀与颜色后缀，尽量像个名字而非货号
+                        nm = hit.getItemCode().split("\\+")[0].replaceFirst("^(?i)GF-", "").trim();
+                    if (nm != null && !nm.isBlank()) specPart = nm.length() > 12 ? nm.substring(0, 12) : nm;
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[产品替换·SKU图] 底栏文案推导失败(按单个装兜底): {}", e.getMessage());
+        }
+        return specPart.isBlank() ? qtyPart : (qtyPart + " | " + specPart);
+    }
+
     private String matchWhiteForItem(List<String> whiteImages, String itemCode, String spec1) {
         if (whiteImages == null || whiteImages.isEmpty()) return null;
         // 候选关键词：itemCode 主件段(去掉 + 后的配件) + spec1，抽取字母数字/尺寸 token

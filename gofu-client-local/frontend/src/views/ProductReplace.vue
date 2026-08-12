@@ -10,12 +10,16 @@ import { useSettingsStore } from '@/stores/settings.js'
 import { useStoresStore } from '@/stores/stores-mgmt.js'
 import { useProductReplaceStore } from '@/stores/product-replace.js'
 import { useImageDownload } from '@/composables/useImageDownload.js'
+import { useGen } from '@/composables/useGen.js'
 
 const ctxStore = useContextStore()
 const settings = useSettingsStore()
 const storesStore = useStoresStore()
 const prStore = useProductReplaceStore()
 const { downloadMany, downloading } = useImageDownload()
+// 08.12：只借 useGen 的定价能力（gen.profitRate + recalcPrice→fillCostAndPrice），
+// 不用它的生图编排——产品替换有自己的抽卡链。跟单品页④面板用的是同一套算价，口径一致。
+const { gen, recalcPrice } = useGen()
 
 const imgUrl = (r) => '/api/gen/img?ref=' + encodeURIComponent(r)
 
@@ -246,7 +250,14 @@ async function parseBatchFiles(files) {
     items.push({ shopName: g.shopName, productName: g.productName, white: g.white, refs: g.refs, detail: g.detail, sku: g.sku,
                  status, profile, warnReason, contextId: '', cloudTaskId: '',
                  pct: 0, phase: '', gachaDone: false, picked: [], gachaImages: [], chainLog: '',
-                 needReparse: false })
+                 needReparse: false,
+                 // 08.12：详情图/SKU图换主体抽卡在批量模式落地（原来只有单商品有，批量一律走
+                 // runStep2 的AI二次生成）。状态按"商品行 × 三条链"管，故每行各带一套；
+                 // 命名与单商品的 prStore.detailXxx / skuXxx 对齐，便于对照。
+                 detailCloudTaskId: '', detailPct: 0, detailPhase: '', detailGachaDone: false,
+                 detailPicked: [], detailGachaImages: [], detailMsg: '',
+                 skuCloudTaskId: '', skuPct: 0, skuPhase: '', skuGachaDone: false,
+                 skuPicked: {}, skuGachaImages: {}, skuMsg: '' })
   }
   batch.items = items
   batch.curIdx = -1
@@ -300,6 +311,13 @@ async function runBatchItem(idx) {
     item.cloudTaskId = info.cloudTaskId
     item.recognized = info.recognized || null
     prStore.syncBatchItem(idx, item)
+    // 08.12：编码反推为空 → 后面 generate-layout 必定出 0 方案（同 ⑨-1 的前置校验，
+    // 后端已在生图前拦，这里只是万一拦漏时别继续往下白跑）
+    if (!item.recognized?.skus?.length) throw new Error('快麦未反推到商品编码，SKU方案必定生成失败，已中断')
+    // 08.12：拿到 contextId 就并行拉起详情图/SKU图两条链（与单商品 startGacha 同款做法：
+    // 三条链各自独立跑、互不等待）。不 await，让它们和主图抽卡同时进行。
+    if (item.detail?.length) runBatchDetailGacha(idx)
+    if (item.sku?.length) runBatchSkuGacha(idx)
     await pollBatchGacha(idx, info.cloudTaskId)
     item.status = 'waiting-pick'
     item.phase = `抽卡完成，请勾选最多 ${item.refs.length || item.refsCount} 张后点「确认并上新」。`
@@ -310,6 +328,127 @@ async function runBatchItem(idx) {
     }
   } catch (e) {
     item.status = 'failed'; item.phase = '抽卡失败：' + e.message
+  }
+}
+
+// -------------------- 08.12：批量模式的详情图/SKU图换主体抽卡 --------------------
+// 与单商品同一套端点（start-detail / start-sku / pick-detail），差别只在状态写 item 而非 prStore
+// ——批量要按"商品行 × 三条链"管进度，不能共用单商品那份全局态。
+// 轮询逻辑与 pollDetailStart/pollDetailGacha 同构，但那两个函数硬绑 prStore，故这里单写一份
+// 参数化版本（不是复制粘贴：状态目标由入参决定，两条链共用同一个 pollStart）。
+
+/** 通用 start 轮询：进度写进 item 的指定字段（pctKey/phaseKey），done 后返回 payload。 */
+async function pollBatchReplaceStart(idx, replaceId, pctKey, phaseKey) {
+  const item = batch.items[idx]
+  while (true) {
+    await new Promise((r) => setTimeout(r, 1200))
+    let t
+    try { t = await api.get('/api/product-replace/progress/' + replaceId) } catch (_) { continue }
+    if (!batch.items[idx]) return null            // 行被重新解析掉了，别再写死值
+    item[pctKey] = Math.min(t.pct || 0, 60); item[phaseKey] = t.phase || '处理中…'
+    if (t.done) { if (t.error) throw new Error(t.error); return t }
+  }
+}
+
+async function runBatchDetailGacha(idx) {
+  const item = batch.items[idx]
+  if (!item?.detail?.length || !item.contextId) return
+  item.detailGachaDone = false; item.detailPicked = []; item.detailGachaImages = []
+  item.detailPct = 0; item.detailPhase = '启动中…'; item.detailMsg = ''
+  try {
+    const started = await api.post('/api/product-replace/start-detail', {
+      contextId: item.contextId, refs: item.detail, count: prStore.detailCount,
+    })
+    if (started.error) throw new Error(started.error)
+    if (!started.replaceId) throw new Error('未返回 replaceId')
+    const info = await pollBatchReplaceStart(idx, started.replaceId, 'detailPct', 'detailPhase')
+    if (!info) return
+    if (!info.cloudTaskId) throw new Error('详情图抽卡启动未返回 cloudTaskId')
+    item.detailCloudTaskId = info.cloudTaskId
+    while (true) {
+      await new Promise((r) => setTimeout(r, 1200))
+      let t
+      try { t = await api.get('/api/flow/task/' + info.cloudTaskId) } catch (_) { continue }
+      if (!batch.items[idx]) return
+      const done = t.progress || 0, total = t.total || prStore.detailCount
+      const succ = t.successCount ?? 0
+      item.detailPct = 60 + Math.round(38 * done / Math.max(1, total))
+      item.detailPhase = `详情图 已尝试${done}/${total}(成功${succ})…`
+        + (done > 0 && succ === 0 ? ' ⚠ 全部失败,请检查生图服务/账户余额' : '')
+      await snapBatchDetail(idx)
+      if (t.status === 'done' || t.status === 'error') {
+        if (t.status === 'error') throw new Error(t.error || `云端生图失败（成功${succ}张）`)
+        await snapBatchDetail(idx)
+        item.detailPct = 100; item.detailGachaDone = true
+        item.detailMsg = `✓ 详情图抽卡完成，共 ${item.detailGachaImages.length} 张，请勾选。`
+        break
+      }
+    }
+  } catch (e) {
+    item.detailMsg = '详情图抽卡失败：' + e.message
+  } finally {
+    prStore.syncBatchItem(idx, item)
+  }
+}
+
+/** 详情图候选池从该行自己的 context 读（不能读 ctxStore.current——它只指向当前选中那一行）。 */
+async function snapBatchDetail(idx) {
+  const item = batch.items[idx]
+  if (!item?.contextId) return
+  try {
+    const c = await api.get('/api/context/' + item.contextId)
+    const imgs = (c?.visual?.detailImages || []).filter(Boolean)
+    if (imgs.length) item.detailGachaImages = imgs
+  } catch (_) {}
+}
+
+async function runBatchSkuGacha(idx) {
+  const item = batch.items[idx]
+  if (!item?.sku?.length || !item.contextId) return
+  item.skuGachaDone = false; item.skuPicked = {}; item.skuGachaImages = {}
+  item.skuPct = 0; item.skuPhase = '启动中…'; item.skuMsg = ''
+  try {
+    // 分组规则与单商品一致（构图统一开关也复用同一个 prStore.skuUnified，它是全局偏好而非单行状态）
+    const groups = prStore.skuUnified
+      ? groupSkuUnified(item.sku, item.white)
+      : groupSkuBySize(item.sku)
+    if (!groups.length) throw new Error('SKU参考图分组为空')
+    const started = await api.post('/api/product-replace/start-sku', {
+      contextId: item.contextId, count: prStore.skuCount,
+      groups: groups.map((g) => ({ sizeKey: g.sizeKey, refs: g.refs })),
+    })
+    if (started.error) throw new Error(started.error)
+    if (!started.replaceId) throw new Error('未返回 replaceId')
+    const info = await pollBatchReplaceStart(idx, started.replaceId, 'skuPct', 'skuPhase')
+    if (!info) return
+    if (!info.cloudTaskId) throw new Error('SKU图抽卡启动未返回 cloudTaskId')
+    item.skuCloudTaskId = info.cloudTaskId
+    while (true) {
+      await new Promise((r) => setTimeout(r, 1200))
+      let t
+      try { t = await api.get('/api/flow/task/' + info.cloudTaskId) } catch (_) { continue }
+      if (!batch.items[idx]) return
+      const done = t.progress || 0, total = t.total || 0
+      const succ = t.successCount ?? 0
+      item.skuPct = 60 + Math.round(38 * done / Math.max(1, total))
+      item.skuPhase = `SKU图 已尝试${done}/${total}(成功${succ})…`
+        + (done > 0 && succ === 0 ? ' ⚠ 全部失败,请检查生图服务/账户余额' : '')
+      if (t.extra) item.skuGachaImages = t.extra
+      if (t.status === 'done' || t.status === 'error') {
+        if (t.status === 'error') throw new Error(t.error || `云端生图失败（成功${succ}张）`)
+        if (t.extra) item.skuGachaImages = t.extra
+        item.skuPct = 100; item.skuGachaDone = true
+        // 云端 results 里的提示（白底图按序回退、某张参考图缺席）同单商品一并带出，最多5条
+        const notes = (t.results || []).map((r) => r && r.message).filter(Boolean).slice(0, 5)
+        item.skuMsg = '✓ SKU图抽卡完成，请每个尺寸勾选1张。'
+          + (notes.length ? '\n⚠ ' + notes.join('\n⚠ ') : '')
+        break
+      }
+    }
+  } catch (e) {
+    item.skuMsg = 'SKU图抽卡失败：' + e.message
+  } finally {
+    prStore.syncBatchItem(idx, item)
   }
 }
 
@@ -371,15 +510,64 @@ function toggleBatch(key) {
 }
 const isBatchPicked = (key) => batchCurItem.value?.picked.includes(key) ?? false
 
+// 08.12：批量的详情图/SKU图勾选（与单商品 toggleDetail / pickSku 同语义，只是落在 item 上）
+function toggleBatchDetail(key) {
+  const item = batchCurItem.value; if (!item) return
+  const maxPick = item.detail?.length || 6
+  const i = item.detailPicked.indexOf(key)
+  if (i >= 0) item.detailPicked.splice(i, 1)
+  else {
+    if (item.detailPicked.length >= maxPick) { ElMessage.warning(`最多选 ${maxPick} 张（与详情图参考图张数一致）`); return }
+    item.detailPicked.push(key)
+  }
+  prStore.syncBatchItem(batch.curIdx, item)
+}
+const isBatchDetailPicked = (key) => batchCurItem.value?.detailPicked?.includes(key) ?? false
+const batchDetailPreview = computed(() => (batchCurItem.value?.detailGachaImages || []).map(imgUrl))
+
+function pickBatchSku(sizeKey, key) {
+  const item = batchCurItem.value; if (!item) return
+  item.skuPicked = { ...item.skuPicked, [sizeKey]: key }
+  prStore.syncBatchItem(batch.curIdx, item)
+}
+const isBatchSkuPicked = (sizeKey, key) => batchCurItem.value?.skuPicked?.[sizeKey] === key
+function batchSkuPreviewFor(sizeKey) {
+  return (batchCurItem.value?.skuGachaImages?.[sizeKey] || []).map(imgUrl)
+}
+/** 当前批量行的 SKU 分组（与单商品 skuGroups 同规则，数据源换成该行的 sku/white）。 */
+const batchSkuGroups = computed(() => {
+  const item = batchCurItem.value
+  if (!item?.sku?.length) return []
+  return prStore.skuUnified ? groupSkuUnified(item.sku, item.white) : groupSkuBySize(item.sku)
+})
+
 async function confirmBatchAndList() {
   const item = batchCurItem.value; if (!item) return
   if (!item.picked.length) { ElMessage.warning('请先勾选主图'); return }
+  // 08.12：同单商品的前置校验。批量场景更该拦——一个商品在 step2 之后才失败，
+  // 白烧的是这一整个商品的详情图+SKU图额度，而这条失败在识别段就已注定。
+  if (!item.recognized?.skus?.length) {
+    item.status = 'failed'
+    item.chainLog = '✗ 快麦未反推到商品编码，生成不出SKU方案，已在生图前跳过（未消耗 step2 额度）。请在快麦ERP补齐编码/白底图。'
+    prStore.syncBatchItem(batch.curIdx, item)
+    return
+  }
   item.status = 'running-list'; item.chainLog = ''
   const idx = batch.curIdx
   const log = (msg) => { item.chainLog = msg }
   try {
-    // M21：详情图/SKU图换主体抽卡面板暂只在单商品模式实现，批量模式沿用现状全AI生成(留给下次)
-    await doChain({ contextId: item.contextId, pickedKeys: item.picked, storeProfile: item.profile, folderName: item.productName, recognized: item.recognized, log })
+    // 08.12：详情图/SKU图换主体抽卡已在批量模式落地（原来这里注释写"暂只在单商品实现、批量沿用
+    // 全AI生成"，现已接上同一套端点）。三个参数与单商品 confirmAndList 一一对应。
+    // 注意批量**不传 pausePricing**：人工核价会弹面板卡住，一个商品卡住整批就堵死了。
+    await doChain({ contextId: item.contextId, pickedKeys: item.picked, storeProfile: item.profile,
+      folderName: item.productName, recognized: item.recognized, log,
+      // 分组按 item 自己算，不用 batchSkuGroups（那个依赖"当前选中行"，虽然此刻一致，
+      // 但耦合选中态会在将来支持"批量一键确认全部行"时悄悄错行）
+      skuRefs: skuRefsFrom(
+        prStore.skuUnified ? groupSkuUnified(item.sku || [], item.white || []) : groupSkuBySize(item.sku || []),
+        item.skuPicked),
+      hadDetailRefs: item.detailGachaDone && (item.detailPicked?.length || 0) > 0,
+      detailPickedKeys: item.detailPicked || [] })
     item.status = 'done'; item.chainLog = (item.chainLog || '') + '\n✓ 全自动完成。'
   } catch (e) {
     item.status = 'failed'; item.chainLog = (item.chainLog || '') + '\n✗ 失败：' + e.message
@@ -415,6 +603,23 @@ async function startGacha() {
     prStore.recognizedCategory = info.recognized?.category || ''
     prStore.recognizedProductName = info.recognized?.productName || ''
     prStore.recognizedSkus = info.recognized?.skus || []
+
+    // 08.12：兜底提示。真正的拦截在后端 ProductReplaceService.startAsync（识别完、调云端抽卡**之前**
+    // 就抛错），因为云端抽卡是在 pg.done=true 之前启动的——前端拿到识别结果时图早在烧了，
+    // 在前端拦一点额度都省不下来。这里只是万一后端拦漏时给个明确说法，不声称省了额度。
+    if (!prStore.recognizedSkus.length) {
+      const w = (info.recognized?.warnings || []).filter(Boolean)
+      throw new Error('快麦未反推到任何商品编码，SKU方案必定生成失败。'
+        + '请在快麦ERP补齐该商品的白底图/编码后重试，或到单品页手动选品上新。'
+        + (w.length ? '\n识别阶段提示：' + w.join('；') : ''))
+    }
+    // 识别段自己报的警告（如"快麦缺白底图的编码：…"）此前从不展示，只躺在后端日志里。
+    // 它不一定致命（编码在但缺白底图仍能出方案），故只提示不中断。
+    const recWarns = (info.recognized?.warnings || []).filter(Boolean)
+    if (recWarns.length) {
+      prStore.msg = '⚠ 识别阶段提示（不影响本次抽卡，但可能影响后续上新）：\n· ' + recWarns.join('\n· ')
+      prStore.msgType = 'warn'
+    }
     await ctxStore.adopt('product-replace', info.contextId)
     prStore.cloudTaskId = info.cloudTaskId
     prStore.contextId = info.contextId
@@ -563,6 +768,73 @@ function toggleDetail(key) {
 const isDetailPicked = (key) => prStore.detailPicked.includes(key)
 const detailGachaPreview = computed(() => prStore.detailGachaImages.map(imgUrl))
 
+// -------------------- 08.12：人工核价（对齐单品页④SKU方案/定价面板）--------------------
+// 产品替换原本是"筛完图 → 全自动冲到上新"，中途没有改价机会，是唯一不能人工定价的模式。
+// 现在在链路中间开一个暂停点：勾了开关就停在这里，等用户改完价点确认再继续。
+// 用 Promise + 保存 resolve 的方式挂起 async 链（比轮询 flag 简单，且天然支持"取消上新"）。
+const pricingPause = reactive({ waiting: false, resolve: null, reject: null })
+
+// 定价面板的数据源：本页自己 adopt 的 context（不用 ctxStore.contextId，它可能被别页顶掉）
+const prCtx = computed(() => ctxStore.currentFor('product-replace'))
+const prPlans = computed(() => prCtx.value?.structure?.plans || [])
+const prPlanIdx = computed({
+  get: () => prCtx.value?.structure?.selectedPlanIndex || 0,
+  set: (i) => { if (prCtx.value?.structure) prCtx.value.structure.selectedPlanIndex = i },
+})
+const prItems = computed(() => prPlans.value[prPlanIdx.value]?.items || [])
+const prZeroCount = computed(() => prItems.value.filter((x) => !(x.groupPrice > 0)).length)
+const fmtPrice = (v) => (Number(v) || 0).toFixed(2)
+
+function waitPricingConfirm() {
+  return new Promise((resolve, reject) => {
+    pricingPause.waiting = true
+    pricingPause.resolve = resolve
+    pricingPause.reject = reject
+  })
+}
+function endPause() { pricingPause.waiting = false; pricingPause.resolve = null; pricingPause.reject = null }
+
+/**
+ * 改价即锁——与单品页 onPriceEdit 完全同一套约定，两个标记都要打：
+ * ① `it.__edited`：前端重算的护栏。`useGen.fillOnePlan` 回填时判的是这个
+ *   （`if (pd.skus[i] && !it.__edited)`），不设它点「按此重算」会把人工价冲掉。
+ * ② `ctx.lockedFields`：跨端的人工锁定字段，后端再生成时据此不覆盖。
+ * 只设 ② 不设 ① 是我第一版的错——那样"按此重算"照样会覆盖人工价。
+ */
+function onPrPriceEdit(idx) {
+  const ctx = prCtx.value
+  if (!ctx) return
+  const it = prItems.value[idx]
+  if (it) it.__edited = true
+  if (!ctx.lockedFields) ctx.lockedFields = []
+  const f = `plans[${prPlanIdx.value}].items[${idx}].groupPrice`
+  if (!ctx.lockedFields.includes(f)) ctx.lockedFields.push(f)
+}
+
+async function prRecalcPrice() {
+  try {
+    await recalcPrice()
+    ElMessage.success('已按当前利润率重算（人工改过的价保持不变）')
+  } catch (e) {
+    ElMessage.error('重算失败：' + (e.message || e))
+  }
+}
+
+function confirmPricing() {
+  if (prZeroCount.value > 0) {
+    ElMessage.warning(`还有 ${prZeroCount.value} 个 SKU 价格为 0（多为快麦缺进价），请先填价或点「按此重算」`)
+    return
+  }
+  const r = pricingPause.resolve
+  endPause()
+  r && r()
+}
+function cancelPricing() {
+  const r = pricingPause.reject
+  endPause()
+  r && r(new Error('已取消上新（方案与定价已生成，可到单品页手动上新）'))
+}
+
 // -------------------- M21：SKU图换主体抽卡(按尺寸分组，独立面板) --------------------
 // 08.09：勾选"构图统一"(挂钩类同模具不同长度)时合并成单组只跑1次抽卡，否则按尺寸各自独立跑。
 // 尺寸清单从白底图(st.white)取，SKU参考图命名常不规范，别从它提尺寸(见 groupSkuUnified 注释)。
@@ -644,10 +916,16 @@ function skuPreviewFor(sizeKey) {
 // (name 带尺寸标识，复用云端 attach-sku-images 现成的按提取尺寸配对逻辑)
 // 08.09："构图统一"模式下 skuPicked 只有1个 key(第一个真实尺寸)，选中的这1张图要展开挂到
 // 全部真实尺寸上(同一模具不同长度复用同一张构图，不必每尺寸各出各的)。
+// 08.12：抽成纯函数 skuRefsFrom(groups, picked)，单商品与批量共用同一套映射规则
+// （原来只有单商品版、且直接读 skuGroups.value/prStore.skuPicked 两个全局态，批量没法用）。
 function skuRefsForGenerateLayout() {
+  return skuRefsFrom(skuGroups.value, prStore.skuPicked)
+}
+
+function skuRefsFrom(groups, picked) {
   if (prStore.skuUnified) {
-    const g = skuGroups.value[0]
-    const ref = g && prStore.skuPicked[g.sizeKey]
+    const g = groups?.[0]
+    const ref = g && picked?.[g.sizeKey]
     if (!ref || !g.realSizes) return []
     // 08.11：白底图文件名提不到尺寸时 realSizes 只有一个假名"未知"。带着"未知"当尺寸发下去，
     // 云端 attach-sku-images(DualTrackController:163 sizeOf) 同样提不到数字 → 走它的 166 行保护
@@ -657,7 +935,7 @@ function skuRefsForGenerateLayout() {
     if (!real.length) return [{ ref }]
     return real.map((sizeKey) => ({ name: sizeKey, ref }))
   }
-  return Object.entries(prStore.skuPicked)
+  return Object.entries(picked || {})
     .filter(([, ref]) => ref)
     .map(([sizeKey, ref]) => ({ name: sizeKey, ref }))
 }
@@ -667,17 +945,36 @@ async function confirmAndList() {
   if (prStore.picked.length === 0) { ElMessage.warning('请先勾选主图'); return }
   // 用本页自己的 contextId(不用 ctxStore.contextId —— 它可能被别页顶掉了)
   if (!prStore.contextId) { ElMessage.error('缺 contextId'); return }
+  // 08.12 全链前置校验：这条链后面还要烧 step2 的详情图/SKU图，再走真实上新。
+  // 把"到上新那一刻才暴露"的致命前提提到这里，避免白烧 step2 再失败。
+  if (!prStore.recognizedSkus?.length) {
+    ElMessage.error('快麦未反推到商品编码，生成不出SKU方案，无法上新。请先在快麦ERP补齐编码/白底图后重新抽卡。')
+    return
+  }
+  // 目标店铺：空串会让后端回退"单店默认 profile"，多店场景下可能**静默上错店**（比报错更糟，
+  // 是之前"确认上新要重登"的真因）。有店铺列表却一个都没登录时，先拦下来。
+  if (storesStore.list?.length && !storesStore.targetProfile) {
+    ElMessage.error('未选定目标店铺（或没有已登录的店铺）。请到「店铺管理」登录并选好目标店铺，避免上错店。')
+    return
+  }
   st.chaining = true; prStore.chainLog = ''
   const log = (msg) => { prStore.chainLog = msg }
   try {
     await doChain({ contextId: prStore.contextId, pickedKeys: prStore.picked, storeProfile: storesStore.targetProfile || '', folderName: prStore.folderName, recognized: { category: prStore.recognizedCategory, productName: prStore.recognizedProductName, skus: prStore.recognizedSkus }, log,
       skuRefs: skuRefsForGenerateLayout(), hadDetailRefs: prStore.detailGachaDone && prStore.detailPicked.length > 0,
-      detailPickedKeys: prStore.detailPicked })
+      detailPickedKeys: prStore.detailPicked,
+      pausePricing: prStore.manualPricing })
     prStore.msg = '✓ 全自动完成：抽卡→筛图→详情/SKU图→方案→定价→上新成功。'; prStore.msgType = 'ok'
   } catch (e) {
-    prStore.chainLog = '✗ 失败：' + e.message; prStore.msg = '全自动链失败：' + e.message; prStore.msgType = 'err'
+    // 人工在核价面板点「取消上新」是**主动选择**，不是链路故障，别报红成"失败"
+    if (/已取消上新/.test(e.message || '')) {
+      prStore.chainLog = '⏸ ' + e.message; prStore.msg = e.message; prStore.msgType = 'warn'
+    } else {
+      prStore.chainLog = '✗ 失败：' + e.message; prStore.msg = '全自动链失败：' + e.message; prStore.msgType = 'err'
+    }
   } finally {
     st.chaining = false
+    endPause()   // 异常路径也要收掉暂停态，否则面板会一直挂在那儿
   }
 }
 
@@ -685,7 +982,7 @@ async function confirmAndList() {
 // log 回调写各自的 chainLog，避免批量模式下日志错写到单商品 prStore.chainLog
 // skuRefs: SKU图换主体抽卡人工筛完的结果[{name,ref}](非空则按尺寸直挂方案 item,不AI生成)
 // hadDetailRefs/detailPickedKeys: 详情图换主体抽卡是否已筛出终稿(是则覆写 detailImages + step2 跳过AI详情图生成)
-async function doChain({ contextId, pickedKeys, storeProfile, folderName, recognized, log, skuRefs, hadDetailRefs, detailPickedKeys }) {
+async function doChain({ contextId, pickedKeys, storeProfile, folderName, recognized, log, skuRefs, hadDetailRefs, detailPickedKeys, pausePricing }) {
   // 1) 筛选覆写
   log('① 覆写选定主图…')
   const p = await api.post('/api/product-replace/pick', { contextId, keys: pickedKeys })
@@ -716,6 +1013,16 @@ async function doChain({ contextId, pickedKeys, storeProfile, folderName, recogn
     if (skuCount === 0) throw new Error('快麦未找到对应商品编码，无法生成SKU方案。请在快麦ERP补充该商品白底图编码后重试，或到单品页手动选品上新。')
   }
   await ctxStore.adopt('product-replace', contextId)
+
+  // 2.5) 08.12：人工核价暂停点。此前这条链从"生成定价"直接冲到"上新"，中间没有任何介入机会，
+  // 产品替换成了唯一不能人工调价的模式（单品上新有④SKU方案/定价面板可改拼单价+重算）。
+  // 勾了「上新前人工核价」就在这里停住，等用户在下方定价面板改完点「确认价格，继续上新」。
+  // 批量模式不传 pausePricing（弹一次卡一个商品，整批会堵死），保持原有全自动行为。
+  if (pausePricing) {
+    log('②b 已生成方案与定价，等待人工核价…')
+    await waitPricingConfirm()
+    log('②b 价格已确认，继续…')
+  }
 
   // 3) step2: 补生详情图(已直传详情图参考则跳过,避免被清空重生) + 逐SKU专属图(已挂图的会被 skuOnlyMissing 跳过)
   log('③ 生成详情图 + SKU图…')
@@ -849,6 +1156,12 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
           </div>
         </div>
         <div class="actions foot">
+          <el-checkbox v-model="prStore.manualPricing" :disabled="busy" style="margin-right:12px">
+            上新前人工核价
+            <el-tooltip content="勾选后：生成方案与定价 → 停下来让你改拼单价/调利润率 → 确认后才继续生图并上新。取消勾选则一路全自动，不停。" placement="top">
+              <span class="q">?</span>
+            </el-tooltip>
+          </el-checkbox>
           <el-button type="success" :disabled="prStore.picked.length === 0 || busy" :loading="st.chaining" @click="confirmAndList">
             {{ st.chaining ? '处理中…' : `确认并全自动上新（${prStore.picked.length} 张）` }}
           </el-button>
@@ -862,6 +1175,38 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
           </el-button>
         </div>
         <pre v-if="prStore.chainLog" class="chainlog">{{ prStore.chainLog }}</pre>
+
+        <!-- 08.12 人工核价面板：链路暂停时才出现，字段与单品页④SKU方案/定价一致 -->
+        <el-card v-if="pricingPause.waiting" class="pricing-pane" shadow="never">
+          <template #header>
+            ⏸ 人工核价 · 改完点「确认价格，继续上新」
+            <span class="hint-gray">（改过的价会被锁定，点「按此重算」不会覆盖）</span>
+          </template>
+          <el-tabs v-if="prPlans.length > 1" v-model="prPlanIdx">
+            <el-tab-pane v-for="(p, i) in prPlans" :key="i" :label="`方案${i + 1}`" :name="i" />
+          </el-tabs>
+          <div class="price-bar">
+            <span>利润率 {{ Math.round(gen.profitRate * 100) }}%</span>
+            <el-slider v-model="gen.profitRate" :min="0.2" :max="0.8" :step="0.01" style="width:200px" />
+            <el-button size="small" @click="prRecalcPrice">按此重算</el-button>
+            <span v-if="prZeroCount" class="zero-warn">⚠ {{ prZeroCount }} 个 SKU 价格为 0（多为快麦缺进价），请填价或重算</span>
+          </div>
+          <el-table :data="prItems" size="small" max-height="300">
+            <el-table-column label="SKU" prop="skuDisplayName" show-overflow-tooltip />
+            <el-table-column label="成本" width="90">
+              <template #default="{ row }">{{ fmtPrice(row.cost) }}</template>
+            </el-table-column>
+            <el-table-column label="拼单价" width="130">
+              <template #default="{ row, $index }">
+                <el-input v-model.number="row.groupPrice" size="small" @change="onPrPriceEdit($index)" />
+              </template>
+            </el-table-column>
+          </el-table>
+          <div class="actions" style="margin-top:10px">
+            <el-button type="primary" @click="confirmPricing">确认价格，继续上新</el-button>
+            <el-button @click="cancelPricing">取消上新（保留方案与定价）</el-button>
+          </div>
+        </el-card>
       </el-card>
 
       <!-- M21：详情图换主体抽卡(可选，有详情图参考图才显示)，与①②并行独立跑，互不等待 -->
@@ -1051,6 +1396,62 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
         <pre v-if="batchCurItem.chainLog" class="chainlog">{{ batchCurItem.chainLog }}</pre>
       </el-card>
 
+      <!-- 08.12 ②b 批量·详情图换主体抽卡（与单商品同构，独立面板、与主图并行） -->
+      <el-card v-if="batchCurItem && (batchCurItem.detail?.length || batchDetailPreview.length)" class="step">
+        <template #header>
+          ②b 筛选详情图 — {{ batchCurItem.productName }}
+          （已选 {{ batchCurItem.detailPicked?.length || 0 }} / {{ batchCurItem.detail?.length || 0 }}，
+          共 {{ batchDetailPreview.length }} 张）
+        </template>
+        <el-progress v-if="batchCurItem.detailPct > 0" :percentage="batchCurItem.detailPct"
+          :status="batchCurItem.detailGachaDone ? 'success' : ''" />
+        <p v-if="batchCurItem.detailPhase" class="phase">{{ batchCurItem.detailPhase }}</p>
+        <div v-if="batchDetailPreview.length" class="grid">
+          <div v-for="(m, i) in batchCurItem.detailGachaImages" :key="i"
+            :class="['cell', { on: isBatchDetailPicked(m) }]">
+            <el-image :src="imgUrl(m)" fit="cover" loading="lazy"
+              :preview-src-list="batchDetailPreview" :initial-index="i" />
+            <el-checkbox class="pickbox" :model-value="isBatchDetailPicked(m)" @click.stop
+              @change="toggleBatchDetail(m)" />
+            <span v-if="isBatchDetailPicked(m)" class="badge">{{ batchCurItem.detailPicked.indexOf(m) + 1 }}</span>
+          </div>
+        </div>
+        <p v-if="batchCurItem.detailMsg" :class="['msg', batchCurItem.detailMsg.startsWith('✓') ? 'ok' : 'err']">
+          {{ batchCurItem.detailMsg }}
+        </p>
+      </el-card>
+
+      <!-- 08.12 ②c 批量·SKU图换主体抽卡（按尺寸分组，每组选1张） -->
+      <el-card v-if="batchCurItem && (batchCurItem.sku?.length || Object.keys(batchCurItem.skuGachaImages || {}).length)" class="step">
+        <template #header>
+          ②c 筛选 SKU 图 — {{ batchCurItem.productName }}
+          （{{ batchSkuGroups.length }} 个分组，每组选 1 张）
+        </template>
+        <el-progress v-if="batchCurItem.skuPct > 0" :percentage="batchCurItem.skuPct"
+          :status="batchCurItem.skuGachaDone ? 'success' : ''" />
+        <p v-if="batchCurItem.skuPhase" class="phase">{{ batchCurItem.skuPhase }}</p>
+        <!-- 复用单商品那套 .psec/.psec-t 类名与 el-image 大图预览，视觉一致、不新增样式 -->
+        <div v-for="g in batchSkuGroups" :key="g.sizeKey" class="psec">
+          <div class="psec-t">
+            {{ g.displayLabel ? `${g.displayLabel}（将复用到：${g.realSizes.join('、')}）` : `尺寸「${g.sizeKey}」` }}
+            （已选 {{ batchCurItem.skuPicked?.[g.sizeKey] ? 1 : 0 }} / 1，
+            共 {{ (batchCurItem.skuGachaImages?.[g.sizeKey] || []).length }} 张）
+          </div>
+          <div class="grid">
+            <div v-for="(m, i) in (batchCurItem.skuGachaImages?.[g.sizeKey] || [])" :key="i"
+              :class="['cell', { on: isBatchSkuPicked(g.sizeKey, m) }]">
+              <el-image :src="imgUrl(m)" fit="cover" loading="lazy"
+                :preview-src-list="batchSkuPreviewFor(g.sizeKey)" :initial-index="i" />
+              <el-checkbox class="pickbox" :model-value="isBatchSkuPicked(g.sizeKey, m)" @click.stop
+                @change="pickBatchSku(g.sizeKey, m)" />
+            </div>
+          </div>
+        </div>
+        <p v-if="batchCurItem.skuMsg" :class="['msg', batchCurItem.skuMsg.startsWith('✓') ? 'warn' : 'err']">
+          {{ batchCurItem.skuMsg }}
+        </p>
+      </el-card>
+
       <!-- ③ 成品预览:确认上新后出现,与单商品同构 -->
       <el-card v-if="batchCurItem && ['running-list','done'].includes(batchCurItem.status)" class="step">
         <template #header>③ 成品预览 — {{ batchCurItem.productName }}<span v-if="batchCurItem.status === 'running-list'" class="gen-hint">· 生成中…</span></template>
@@ -1105,6 +1506,12 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
 .msg.err { color: #f56c6c; }
 /* 08.11 新增：完成但有需要人工核对的提示(白底图按序回退、某张参考图缺席)，橙色区别于纯成功的绿 */
 .msg.warn { color: #e6a23c; }
+/* 08.12 人工核价面板：嵌在抽卡卡片内，用橙色边框区别于外层，提示"这里在等你操作" */
+.pricing-pane { margin-top: 12px; border: 1px solid #e6a23c; }
+.price-bar { display: flex; align-items: center; gap: 12px; margin: 8px 0; flex-wrap: wrap; font-size: 13px; color: #606266; }
+.zero-warn { color: #e6a23c; font-size: 12px; }
+.hint-gray { font-size: 12px; color: #909399; font-weight: normal; }
+.q { display: inline-block; width: 14px; height: 14px; line-height: 14px; text-align: center; border-radius: 50%; background: #c0c4cc; color: #fff; font-size: 11px; margin-left: 4px; cursor: help; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin-top: 8px; }
 /* 点图=开大图(zoom-in),勾选只认左上角复选框 —— 两者不再抢同一次点击 */
 .cell { position: relative; cursor: zoom-in; border: 3px solid transparent; border-radius: 6px; overflow: hidden; aspect-ratio: 1; }

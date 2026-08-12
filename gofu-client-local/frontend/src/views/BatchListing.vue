@@ -89,7 +89,11 @@ async function genSku(idx) {
     // 按设置决定是否自动上新
     if (!settings.settings.batchAutoList) {
       o.taskStatus = 'done'; o.status = 'ready'
+      // 08.12：`o.warnings`（建档段带回的，如"某些 SKU 快麦无进价"）原来只存不显示，
+      // 模板里一处都没渲染 → 用户看到"✓ 已生图+定价"就直接去上新，看不到隐患。并进行内提示。
+      const w = (o.warnings || []).filter(Boolean)
       o.taskMsg = `✓ 已生图+定价，可点「开始批量上新」上到「${o.shopName}」`
+        + (w.length ? `\n⚠ ${w.join('；')}` : '')
       return
     }
     o.taskMsg = `从context上新到「${o.shopName}」…`
@@ -231,7 +235,8 @@ const previewPlanIdx = ref(0)
 .prod-row { padding: 8px 0; border-bottom: 1px solid #f0f2f5; }
 .prod-main { display: flex; align-items: center; gap: 8px; }
 .prod-name { flex: 1; font-size: 13px; }
-.prod-msg { font-size: 12px; color: #606266; margin-top: 4px; }
+/* white-space:pre-line —— 08.12 起 taskMsg 可能追加换行的 ⚠ 警告行，默认会被挤成一行 */
+.prod-msg { font-size: 12px; color: #606266; margin-top: 4px; white-space: pre-line; }
 .prod-msg.error { color: #f56c6c; }
 .prod-msg.done { color: #67c23a; }
 .prod-miss { font-size: 12px; color: #e6a23c; margin-top: 2px; }

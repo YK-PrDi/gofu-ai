@@ -93,6 +93,9 @@ export function useGen() {
   // 第一步:布局+主图(源 runLayout)
   async function runLayout() {
     if (!entry.whites.length) { gen.msg = '请先加白底图'; return }
+    // 08.12：品类为空也会一路生图到上新才炸（拼多多类目/必填属性定不出来）。这里跟白底图同等对待，
+    // 生图前就拦——对齐 SemiAutoOrchestrator 那条半自动链的做法（它在提交前校验品类非空）。
+    if (!entry.categoryStr) { gen.msg = '请先选品类（品类为空定不出拼多多类目与必填属性，上新会失败）'; return }
     if ((ctxStore.current?.visual?.mainImages || []).length && !confirm('已有主图，重新生成将【覆盖】现有所有主图与详情图，是否继续？')) return
     gen.running = true; gen.done = false; gen.layoutDone = false; gen.progress = 5
     try {
@@ -303,6 +306,7 @@ export function useGen() {
   // 单次轮询到底,前端不再串接两步。step1/step2(runLayout/runSkuImages)保留给手选方案页。
   async function runStepAll(antipriceTemplates) {
     if (!entry.whites.length) { gen.msg = '请先加白底图'; return }
+    if (!entry.categoryStr) { gen.msg = '请先选品类（品类为空定不出拼多多类目与必填属性，上新会失败）'; return }
     if ((ctxStore.current?.visual?.mainImages || []).length && !confirm('已有主图，重新生成将【覆盖】现有所有主图/详情/SKU图，是否继续？')) return
     gen.running = true; gen.done = false; gen.layoutDone = false; gen.progress = 5
     try {

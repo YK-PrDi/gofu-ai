@@ -10,6 +10,7 @@ import { useKaipinStore } from '@/stores/kaipin.js'
 import { useImageDownload } from '@/composables/useImageDownload.js'
 import CreativeMaterialDialog from '@/components/CreativeMaterialDialog.vue'
 import DisneyMaterialDialog from '@/components/DisneyMaterialDialog.vue'
+import CascadeStickerTag from '@/components/CascadeStickerTag.vue'
 
 const ctxStore = useContextStore()
 const kpStore = useKaipinStore()
@@ -42,14 +43,13 @@ const analyzing = ref(false)
 const generating = ref(false)
 
 // ─── 标签列表（局部，onMounted 加载一次） ───
-// 08.10：改成按大组分层（迪士尼元素/中华元素），仿品类选择器"先选组再选组内标签"的交互。
-// tagGroups = {"迪士尼元素": [{tag,count},...], "中华元素": [...]}；selectedGroup 是当前选中的组，
-// 决定下拉框显示哪一组的标签。旧的扁平 tags 不再用。
+// 08.10：改成按大组分层（迪士尼元素/中华元素）。
+// tagGroups = {"迪士尼元素": [{tag,count},...], "中华元素": [...]}，整份传给 CascadeStickerTag，
+// 组/标签的两级选择状态都在那个组件内部，这里只留数据源与错误态。旧的扁平 tags 不再用。
+// 08.12：原来的 selectedGroup/groupOptions/tagsInGroup/onSelectGroup 随两个 el-select 一起删除。
 const tagGroups = ref({})
-const selectedGroup = ref('')   // 当前选中的大组
 const tagsErr = ref('')   // 非空=拉取标签失败(与"真的没素材"区分开)
-const groupOptions = computed(() => Object.keys(tagGroups.value))
-const tagsInGroup = computed(() => tagGroups.value[selectedGroup.value] || [])
+const hasAnyTag = computed(() => Object.keys(tagGroups.value).length > 0)
 // 迪士尼素材库管理弹窗（08.10 新增，用户自传素材）
 const disneyDialogOpen = ref(false)
 
@@ -103,21 +103,17 @@ async function loadTags() {
   try {
     const d = await api.get('/api/disney/tags-by-group')
     tagGroups.value = d.groups || {}
-    // 若当前选中的组已不存在（如刚删完该组最后一张素材），清空选择，避免下拉框卡在死值上
-    if (selectedGroup.value && !tagGroups.value[selectedGroup.value]) {
-      selectedGroup.value = ''; kpStore.selectedTag = ''
+    // 若当前选中的标签已不存在（如刚删完该标签最后一张素材），清空选择，避免卡在死值上
+    if (kpStore.selectedTag) {
+      const stillThere = Object.values(tagGroups.value)
+        .some((list) => (list || []).some((t) => t.tag === kpStore.selectedTag))
+      if (!stillThere) kpStore.selectedTag = ''
     }
   } catch (e) {
     tagsErr.value = e.message || String(e)
     console.warn('[开品] 加载标签失败:', tagsErr.value)
   }
 }
-// 切组后清空已选标签（组和标签是两级级联，换组不该带着上一组的标签值）
-function onSelectGroup(g) {
-  selectedGroup.value = g
-  kpStore.selectedTag = ''
-}
-
 // ─── 图片选取 ───
 function fileToB64(f) {
   return new Promise((resolve) => {
@@ -369,25 +365,18 @@ const isPicked = (key) => kpStore.picked.includes(key)
       <el-divider />
       <el-row :gutter="12" align="middle" class="gen-opts">
         <el-col :span="10">
-          <!-- 08.10：改成仿品类选择器的两级——先选大组(迪士尼元素/中华元素)，再选组内标签(角色/系列)。
-               不自动选中首组/首标签:同上一版的顾虑，别把"不使用贴纸"这个空值选项挤没了。 -->
+          <!-- 08.12：两个并排 el-select（选组→手动清空→再选标签）换成单个级联选择器，
+               交互与品类选择器一致（点击框→弹窗→两列点选+搜索）。空值仍表示"不使用贴纸"，
+               走「产品A+产品B 碰撞」那条原始路径，弹窗底部有显式的"不使用贴纸"按钮。 -->
           <span class="label">贴纸标签</span>
-          <el-select v-model="selectedGroup" size="small" style="width:110px" placeholder="选大组" clearable @change="onSelectGroup">
-            <el-option v-for="g in groupOptions" :key="g" :value="g" :label="g" />
-          </el-select>
-          <el-select v-model="kpStore.selectedTag" size="small" style="width:150px" placeholder="不使用贴纸"
-            clearable :disabled="!selectedGroup" class="ml8">
-            <!-- 空值=不用贴纸,走「产品A+产品B 碰撞」这条原始路径 -->
-            <el-option value="" label="不使用贴纸（用产品B碰撞）" />
-            <el-option v-for="t in tagsInGroup" :key="t.tag" :value="t.tag" :label="`${t.tag}（${t.count}张）`" />
-          </el-select>
+          <CascadeStickerTag v-model="kpStore.selectedTag" :groups="tagGroups" class="casc-inline" />
           <el-button size="small" class="ml8" @click="disneyDialogOpen = true">管理素材库</el-button>
           <!-- 拉取失败 ≠ 没素材:失败时给出真实原因+重试,不再误导用户去重新导素材 -->
           <div v-if="tagsErr" class="hint">
             （读取素材库失败：{{ tagsErr }}——素材可能是在的，先确认云端 5020 已启动且连的是同一个 gofu-cloud.db
             <el-button link type="primary" size="small" @click="loadTags">重试</el-button>）
           </div>
-          <div v-else-if="!groupOptions.length" class="hint">（素材库为空，点「管理素材库」上传，或上传产品B图走碰撞路径）</div>
+          <div v-else-if="!hasAnyTag" class="hint">（素材库为空，点「管理素材库」选文件夹导入，或上传产品B图走碰撞路径）</div>
         </el-col>
         <el-col :span="7">
           <span class="label">生成张数</span>
@@ -451,6 +440,8 @@ const isPicked = (key) => kpStore.picked.includes(key)
 .mb8 { margin-bottom: 8px; }
 .ml8 { margin-left: 8px; }
 .label { font-size: 13px; color: #606266; margin-right: 6px; }
+/* 级联框内部是 div(块级)，不加这个会独占一行、跟"贴纸标签"标签和右侧按钮错开 */
+.casc-inline { display: inline-block; width: 240px; vertical-align: middle; }
 .hint { font-size: 12px; color: #f56c6c; margin-top: 4px; }
 .library-hint { padding: 12px; background: #f5f7fa; border-radius: 8px; font-size: 13px; color: #606266; }
 .library-hint p { margin: 0 0 8px; }

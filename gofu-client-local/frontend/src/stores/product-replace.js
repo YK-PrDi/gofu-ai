@@ -46,6 +46,12 @@ export const useProductReplaceStore = defineStore('productReplace', {
     // 匹配不上就整批拒绝，已在 FlowController 改为按序回退兜底；extractSizeKey 也删了裸数字兜底
     // (它才是"假尺寸44cm"的来源)。默认值保持勾选：对挂钩类同模具场景本就合理，不是为绕 bug 而留。
     skuUnified: true,
+    // 08.12：上新前人工核价。产品替换原来是"筛完图→全自动冲到上新"，中途没有改价机会，
+    // 是唯一不能人工定价的模式（单品上新有④SKU方案/定价面板）。勾选后链路在"方案/定价"之后
+    // 停住，露出定价表让人改拼单价/调利润率重算，确认后再继续 step2+上新。
+    // 默认开：真实提交上新前让人看一眼价格，比事后发现价错更划算；不想核价的可以取消勾选。
+    // 仅单商品模式生效——批量模式弹一次卡一个商品，整批会堵死（见 doChain 的 pausePricing）。
+    manualPricing: true,
     // 批量状态(白底/参考图 base64 太大不存,切页回来 pending 行需重选文件夹)
     batchItems: [],   // [{shopName,productName,status,profile,warnReason,contextId,cloudTaskId,pct,phase,gachaDone,picked,gachaImages,chainLog,refsCount,whiteCount}]
     batchCurIdx: -1,
@@ -69,6 +75,7 @@ export const useProductReplaceStore = defineStore('productReplace', {
       this.skuMsg = ''; this.skuMsgType = ''; this.skuGachaDone = false
       this.skuPicked = {}; this.skuGachaImages = {}
       this.skuUnified = true
+      this.manualPricing = true
       useContextStore().releaseOwner('product-replace')
     },
     syncBatchItem(idx, item) {

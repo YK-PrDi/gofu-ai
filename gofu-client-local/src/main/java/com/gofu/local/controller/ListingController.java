@@ -27,17 +27,21 @@ public class ListingController {
     private final ContextToListingMapper contextToListingMapper;
     private final AccessoryRuleService accessoryRuleService;
     private final com.gofu.local.service.listing.StoreService storeService;
+    /** 08.12：前置校验单店默认 cookie 路径要用（与 ListingService 同一套 userDataDir 推导规则）。 */
+    private final com.gofu.local.config.AppProperties appProperties;
 
     public ListingController(ListingService listingService,
                              ContextSyncService contextSyncService,
                              ContextToListingMapper contextToListingMapper,
                              AccessoryRuleService accessoryRuleService,
-                             com.gofu.local.service.listing.StoreService storeService) {
+                             com.gofu.local.service.listing.StoreService storeService,
+                             com.gofu.local.config.AppProperties appProperties) {
         this.listingService = listingService;
         this.contextSyncService = contextSyncService;
         this.contextToListingMapper = contextToListingMapper;
         this.accessoryRuleService = accessoryRuleService;
         this.storeService = storeService;
+        this.appProperties = appProperties;
     }
 
     /**
@@ -81,6 +85,33 @@ public class ListingController {
             if (!storeProfile.isBlank()) {
                 config.setCookiesPath(storeService.cookiesPathOf(storeProfile));
                 config.setUserDataDir(storeService.userDataDirOf(storeProfile));
+            }
+            // 08.12 前置校验：本端点是产品替换/单品上新/导入建品**共用**的上新入口，原来一道校验都没有
+            //   （fetch → map → runListing 直冲），而 SemiAutoOrchestrator 那条半自动链在提交前有六道
+            //   （店铺已匹配/已登录/品类非空/完整性…，:91~:107）。同样的失败在两条链上体验差一个量级：
+            //   半自动明确报"未登录，请先登录"，这里要拖到 Playwright 起浏览器发现没登录态才炸
+            //   ——正是 :103 那句注释"别拖到 Playwright 提交才炸"想避免的形态。
+            //   `ListingService` 只 log 不校验 cookie 存在性（:75 那行日志），故必须在这里拦。
+            //   注意 storeProfile 为空（单店）时 cookiesPath 此刻还没被设——它是在 ListingService
+            //   内部回退成 `userDataDir + "/pdd_cookies.json"` 的（那边 :69~:71）。这里按同一规则
+            //   补出来校验，否则最常用的单店路径反而漏掉，等于只保护了多店。
+            String ck = config.getCookiesPath();
+            if (ck == null || ck.isBlank()) {
+                String udd = appProperties.getPaths().getUserDataDir();
+                if (udd == null || udd.isBlank()) udd = System.getProperty("user.dir");
+                ck = udd + "/pdd_cookies.json";
+            }
+            if (!new java.io.File(ck).isFile()) {
+                return ResponseEntity.badRequest().body(Map.of("error",
+                        (storeProfile.isBlank() ? "默认店铺" : "店铺「" + storeProfile + "」")
+                        + "未登录（找不到 cookie 文件 " + ck + "），请先到「店铺管理」登录后再上新。"
+                        + "已在启动浏览器前中断，避免跑到提交环节才失败。"));
+            }
+            // 品类为空 → 拼多多类目/必填属性会残缺，同样拖到提交才炸（对齐半自动 :105 那道校验）
+            if (ctx.getCategory() == null || ctx.getCategory().isBlank()) {
+                return ResponseEntity.badRequest().body(Map.of("error",
+                        "该商品档案没有品类（category 为空），无法确定拼多多类目与必填属性，已中断上新。"
+                        + "请先在单品页选好品类，或确认文件夹名按「品类-主件名」命名。"));
             }
             String taskId = listingService.runListing(config, dryRun);
             return ResponseEntity.ok(Map.of("taskId", taskId));

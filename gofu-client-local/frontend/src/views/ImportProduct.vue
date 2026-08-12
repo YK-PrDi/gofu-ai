@@ -156,7 +156,14 @@ async function runGenerate() {
     if (started.error) throw new Error(started.error)
     if (!started.importId) throw new Error('未返回 genId')
     const d = await pollImport(started.importId)
-    if (d?.warnings?.length) d.warnings.forEach((w) => console.warn('[导入·生成]', w))
+    // 08.12：生成段的 warnings 原来**只打 console.warn**，界面上完全看不见——而里面装的正是
+    // "以下 SKU 快麦无进价,定不出价(拼单价按0成本算,请手动核价)"这类会直接导致**上错价**的信息
+    // （`StyleImportService.generateLayout` warnings，见识别段那份已渲染在 :319 的 el-alert，
+    // 两段待遇不一致纯属遗漏）。这里改成并进 recWarnings 一起渲染，用户能立刻看到。
+    if (d?.warnings?.length) {
+      d.warnings.forEach((w) => console.warn('[导入·生成]', w))
+      imp.recWarnings = [...(imp.recWarnings || []), ...d.warnings]
+    }
     imp.recognized = false
     await ctxStore.adopt('import', pageCtxId.value)
     // 生成完(含后端算价)进自动链:补SKU图→风格迁移→上新(不再前端补算定价)
@@ -316,8 +323,12 @@ onMounted(async () => {
                 <span v-if="!imp.recSkus.length" class="empty">未反推到 SKU 单品（可仍生成,方案将无 SKU 阶梯）</span>
               </span>
             </div>
-            <el-alert v-for="(w, i) in imp.recWarnings" :key="i" :title="w" type="warning" :closable="false" class="cf-warn" />
           </div>
+          <!-- 08.12：警告区从 v-if="imp.recognized" 容器里**搬出来**独立渲染。原来它嵌在识别结果
+               确认卡内，而 runGenerate 一开始就把 recognized 置 false → 生成段追加的警告
+               （"某些 SKU 快麦无进价、定不出价"这类会导致上错价的）会一闪就消失，等于白加。
+               现在只要有警告就一直显示，跟识别态无关。 -->
+          <el-alert v-for="(w, i) in imp.recWarnings" :key="i" :title="w" type="warning" :closable="false" class="cf-warn" />
           <div v-if="imp.folderName" class="picked">
             已选：<b>{{ imp.folderName }}</b>
             <span class="counts">（主图{{ imp.counts.main }}·详情{{ imp.counts.detail }}·白底{{ imp.counts.white }}·sku{{ imp.counts.sku }}）</span>
