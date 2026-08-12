@@ -47,6 +47,8 @@ packaging/launcher/build/
 *.zip
 # 拼多多浏览器 profile（含登录态 Cookie，绝不提交）
 gofu-client-local/tools/pdd_browser_profile/
+# 市调抓图买家号 profile（含买家登录态 Cookie，绝不提交）
+gofu-client-local/tools/pdd_buyer_profile/
 # 补发 ERP 浏览器 profile（含快麦ERP登录态,机器相关,绝不提交）
 erp_reship_profile/
 gofu-client-local/erp_reship_profile/
