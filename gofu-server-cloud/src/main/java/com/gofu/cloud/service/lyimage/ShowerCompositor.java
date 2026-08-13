@@ -338,6 +338,96 @@ public class ShowerCompositor {
         drawFitText(g, rightTxt, mid, by, bx + bw - mid, bh, 56, Color.WHITE);
     }
 
+    /**
+     * 08.12 对外入口：给一张已生成好的 SKU 图贴上三格规格信息栏，**就地覆写**该文件。
+     * 生图链路（FlowController.genReplaceInto）出图后调它，AI 不再负责画这条栏。
+     *
+     * @param img   已生成的 SKU 图（就地覆写；失败则原样保留，不抛断整条编排）
+     * @param cells 各格文字，见 {@link #drawSkuSpecBanner}
+     * @return true=已贴上；false=跳过或失败（调用方据此决定是否记 warn，但不应中断出图）
+     */
+    public boolean stampSkuSpecBanner(File img, java.util.List<String> cells) {
+        if (img == null || !img.isFile() || cells == null || cells.isEmpty()) return false;
+        try {
+            BufferedImage base = ImageIO.read(img);
+            if (base == null) { log.warn("[SKU信息栏] 读图失败，跳过: {}", img.getName()); return false; }
+            // 统一转 RGB 画布：源图可能是带 alpha 的 PNG，直接 createGraphics 后写 jpg 会出问题
+            BufferedImage canvas = new BufferedImage(base.getWidth(), base.getHeight(), BufferedImage.TYPE_3BYTE_BGR);
+            Graphics2D g = canvas.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+            g.drawImage(base, 0, 0, null);
+            drawSkuSpecBanner(g, canvas, cells);
+            g.dispose();
+            ImageIO.write(canvas, "jpeg", img);
+            log.info("[SKU信息栏] 已贴: {} ← {}", img.getName(), String.join(" │ ", cells));
+            return true;
+        } catch (Exception e) {
+            log.warn("[SKU信息栏] 贴失败(保留原图): {} - {}", img.getName(), e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 08.12：架类 SKU 图的三格白底信息栏（照用户给的统一构图模板：{@code 单个装 │ 双层 │ 产品尺寸：140mm*180mm*300mm}）。
+     *
+     * <p><b>为什么必须代码画</b>：08.12 实测让 AI 画这条栏，文字虽然没糊，但<b>数字是照抄参考图模板的</b>
+     * ——拿一张白底图上零标注的干净图（雪人锅盖架）出图，它照样写出与模板一字不差的
+     * {@code 140mm*180mm*300mm}，说明模型根本没在读白底图的尺寸标注。那意味着<b>所有商品的底栏都会
+     * 写成同一组数字</b>，比糊掉更危险——糊了看得出来，抄错了看着挺正常，属虚假宣传风险。
+     * 故尺寸数字必须由 Java 侧从 SKU 数据算好后精确绘制，不经过模型。
+     *
+     * <p>版式与 {@link #drawBottomBanner} 的两色版不同（那个是花洒用的深/浅双色块），这里是模板那种
+     * 半透明白底 + 细竖线分三格，故单独成方法；但字体/自适应字号/圆角这些基础件都复用现成的。
+     *
+     * @param cells 各格文字，2~3 格（如 {@code ["单个装","双层","产品尺寸：140mm*180mm*300mm"]}）；
+     *              为空或全空白则整条不画
+     */
+    void drawSkuSpecBanner(Graphics2D g, BufferedImage base, java.util.List<String> cells) {
+        if (cells == null || cells.isEmpty()) return;
+        java.util.List<String> cs = new java.util.ArrayList<>();
+        for (String c : cells) if (c != null && !c.isBlank()) cs.add(c.trim());
+        if (cs.isEmpty()) return;
+
+        int W = base.getWidth(), H = base.getHeight();
+        int bh = (int) (H * 0.088);                 // 栏高约 8.8%（模板目测同量级）
+        int by = H - bh - (int) (H * 0.045);        // 距底 4.5%
+        int bx = (int) (W * 0.13), bw = W - bx * 2; // 左右各留 13%，比两色通栏窄，居中更像标签
+        int arc = bh;                               // 两端全圆角=胶囊
+
+        Object oldAA = g.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        // 轻微投影，让标签从场景里浮起来（与卡片同款手法）
+        int sh = Math.max(2, bh / 14);
+        g.setColor(new Color(0, 0, 0, 38));
+        g.fillRoundRect(bx + sh, by + sh, bw, bh, arc, arc);
+        // 半透明白底（不用纯白：压在木纹台面上纯白会太生硬）
+        g.setColor(new Color(255, 255, 255, 235));
+        g.fillRoundRect(bx, by, bw, bh, arc, arc);
+
+        // 分格：最后一格（产品尺寸）字最多，给它更大权重
+        int n = cs.size();
+        int[] wts = n == 3 ? new int[]{22, 22, 56} : (n == 2 ? new int[]{34, 66} : new int[]{100});
+        int totalWt = 0; for (int w : wts) totalWt += w;
+        int inset = (int) (bw * 0.035);              // 两端内缩，文字不压到圆角上
+        int usable = bw - inset * 2;
+        int cx = bx + inset;
+        Color txt = new Color(0x3A, 0x33, 0x2C);     // 深棕灰，配奶白底比纯黑柔和
+        for (int i = 0; i < n; i++) {
+            int cw = (int) ((long) usable * wts[i] / totalWt);
+            drawFitText(g, cs.get(i), cx, by, cw, bh, (int) (bh * 0.46), txt);
+            // 细竖分隔线（末格后不画）
+            if (i < n - 1) {
+                int lx = cx + cw;
+                g.setColor(new Color(0xC9, 0xC2, 0xB8));
+                g.fillRect(lx, by + (int) (bh * 0.22), Math.max(1, W / 512), (int) (bh * 0.56));
+            }
+            cx += cw;
+        }
+        if (oldAA != null) g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, oldAA);
+    }
+
     /** 底条/通栏代表色：优先从主图（bgRef）四角采样取均值，主图不可用则退回从生成图采样。整批用同一主图→颜色统一。 */
     private Color bgColor(File bgRef, BufferedImage fallback) {
         if (bgRef != null && bgRef.isFile()) {

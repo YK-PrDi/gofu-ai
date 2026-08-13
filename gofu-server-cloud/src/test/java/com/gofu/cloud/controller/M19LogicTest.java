@@ -54,7 +54,8 @@ class M19LogicTest {
         // 构造器参数只为拿到实例反射调纯函数 splitByPlanHeader，全传 null 不会被用到。
         // 08.04：构造器已从 6 参增到 8 参（新增 templateService/disneyAssetService）；
         // 08.08：再增到 9 参（新增 creativeMaterialService）——补齐参数个数。
-        FlowController fc = new FlowController(null, null, null, null, null, null, null, null, null);
+        // 08.12：再增到 11 参（新增 compositor 信息栏合成 + lyProps 视觉识别配置）。
+        FlowController fc = new FlowController(null, null, null, null, null, null, null, null, null, null, null);
         Method m = FlowController.class.getDeclaredMethod("splitByPlanHeader", String.class);
         m.setAccessible(true);
         String raw = "【总分析】总卖点：稳固收纳\n"

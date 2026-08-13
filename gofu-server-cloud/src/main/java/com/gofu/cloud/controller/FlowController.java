@@ -50,6 +50,10 @@ public class FlowController {
     private final com.gofu.cloud.service.lyimage.PromptTemplateService templateService;   // 0a：主图构图库(按品类取构图)
     private final DisneyAssetService disneyAssetService;
     private final com.gofu.cloud.service.CreativeMaterialService creativeMaterialService;   // 开品创意素材库(市调品图随机碰撞)
+    private final com.gofu.cloud.service.lyimage.ShowerCompositor compositor;   // 08.12：SKU图底部信息栏代码合成
+    /** 08.12：视觉识别(读白底图尺寸)用的模型/端点/key。app.qwen 的 key 取自未设置的环境变量，
+     *  真正配了 key 的是 ly-image.text（LyTextService 一直用它），故读这套。 */
+    private final com.gofu.cloud.config.LyImageProperties lyProps;
     private final OkHttpClient http = new OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build();
 
@@ -59,7 +63,9 @@ public class FlowController {
                           com.gofu.cloud.service.lyimage.ImageGenService lyImageGen,
                           com.gofu.cloud.service.lyimage.PromptTemplateService templateService,
                           DisneyAssetService disneyAssetService,
-                          com.gofu.cloud.service.CreativeMaterialService creativeMaterialService) {
+                          com.gofu.cloud.service.CreativeMaterialService creativeMaterialService,
+                          com.gofu.cloud.service.lyimage.ShowerCompositor compositor,
+                          com.gofu.cloud.config.LyImageProperties lyProps) {
         this.imageGen = imageGen;
         this.lyTextService = lyTextService;
         this.contextService = contextService;
@@ -69,6 +75,8 @@ public class FlowController {
         this.templateService = templateService;
         this.disneyAssetService = disneyAssetService;
         this.creativeMaterialService = creativeMaterialService;
+        this.compositor = compositor;
+        this.lyProps = lyProps;
     }
 
     /**
@@ -360,6 +368,26 @@ public class FlowController {
                 if (tpl != null && tpl.isFile()) unifiedSkuRef = tpl.getAbsolutePath();
                 else log.warn("[产品替换·SKU图] 架类统一构图模板缺失(assets/shelf-ref/_通用SKU构图/架类SKU统一构图.png)，回退用用户参考图");
             }
+            // 08.12 后端同源保险：架类**不允许把多规格并成一组**。前端已按品类禁用「构图统一」
+            //   （unifiedActive()），这里再拦一道，防止别的入口/老前端/直接打接口绕过去。
+            //   为什么必须拦：底栏现在印真实尺寸，而尺寸识别能区分同款不同高（实测 300mm vs 250mm）。
+            //   并成一组只会用第 1 张白底图出图，那张图的尺寸会被映射到所有规格 → 某规格标错尺寸，
+            //   属虚假宣传，比"构图不统一"严重得多。
+            //   拆法：按 context 里可用白底图逐张成组，sizeKey 沿用原组的（后端 matchWhiteForItem 仍按它匹配）。
+            if (shelfCat && rawGroups.size() == 1 && usableWhites.size() > 1) {
+                Map<String, Object> only = rawGroups.get(0);
+                List<Map<String, Object>> expanded = new ArrayList<>();
+                for (int wi = 0; wi < usableWhites.size(); wi++) {
+                    Map<String, Object> ng = new LinkedHashMap<>(only);
+                    // sizeKey 加序号区分，避免多组同名把 extra(按 sizeKey 分组的候选池)互相覆盖
+                    ng.put("sizeKey", String.valueOf(only.getOrDefault("sizeKey", "规格")) + "-" + (wi + 1));
+                    ng.put("__forceWhite", usableWhites.get(wi));   // 指定该组用哪张白底图，不再走匹配/回退
+                    expanded.add(ng);
+                }
+                log.warn("[产品替换·SKU图] 架类禁用构图统一：1 组已按白底图拆成 {} 组（每规格各出一张，" +
+                        "避免一张图套所有规格导致底栏尺寸标错）", expanded.size());
+                rawGroups = expanded;
+            }
             for (Map<String, Object> g : rawGroups) {
                 String sizeKey = String.valueOf(g.getOrDefault("sizeKey", "")).trim();
                 if (sizeKey.isEmpty()) continue;
@@ -378,8 +406,11 @@ public class FlowController {
                     log.info("[产品替换·SKU图] 分组「{}」未传参考图 → 用架类统一构图模板", sizeKey);
                 }
                 if (refImages.isEmpty()) { skippedSizes.add(sizeKey + "(无参考图)"); continue; }
+                // 08.12：架类拆组时已指定该组用哪张白底图（见上面 __forceWhite），直接用，不再走匹配/回退
+                //   ——拆组的目的就是"每张白底图各出一张"，再去匹配反而可能几组撞到同一张。
+                String forced = g.get("__forceWhite") == null ? null : String.valueOf(g.get("__forceWhite"));
                 // 按尺寸精确匹配白底图：复用现有 matchWhiteForItem 的尺寸/编码匹配规则，避免笛卡尔积乱配
-                String whiteBg = matchWhiteForItem(whiteImages, sizeKey, sizeKey);
+                String whiteBg = forced != null ? forced : matchWhiteForItem(whiteImages, sizeKey, sizeKey);
                 // 08.11 兜底：匹配失败不再直接跳过。matchWhiteForItem 只认「文件名含主件码」或「30CM 这类
                 // 尺寸 token」，而白底图文件名**经常两者都不含**——实测微信截图名(微信图片_20260717163649_1334_16.png)
                 // 以及"一层/二层/三层"这类**按层数而非厘米数**分档的品类，都注定匹配不上；前端同源地把
@@ -661,24 +692,31 @@ public class FlowController {
         if (count < n) log.warn("[{}] 目标张数({})少于参考图张数({}), 无法保证每张参考图都被抽到，建议提高张数或减少参考图",
                 logTag, count, n);
 
-        // 08.12：架类 SKU 图的底部信息栏。三格文案里**只有尺寸交给模型从白底图上读**——白底图本身
-        //   印着工程标注（30cm 总高、18cm、13.5cm…），是唯一数据源（快麦 ERP 不返回长宽高，已核实）。
-        //   件数/层数由 buildSkuBannerText 在 Java 侧算好传进来，不让模型猜。
-        //   ⚠️ 已知风险（用户 08.12 知情后选择"让 AI 一起画"）：gpt-image 类模型画中文与数字容易糊
-        //   （"单个装"成似字非字、140mm 画成 14Omm、每张位置字号飘）。若实测糊了，改法是把这段
-        //   拆成"AI 只出产品+场景"+"ShowerCompositor 后期画信息栏"（那边已有底部通栏与 drawString 能力），
-        //   构图与 prompt 其余部分不用重做——故此处单独成段、可整段摘除。
+        // 08.12：底部信息栏**改由代码合成**，prompt 里不再提它，只多一句"别自己画文字"。
+        //   为什么推翻上一版（让 AI 画）：实测文字没糊，但**数字是照抄参考图模板的**——用一张白底图上
+        //   零标注的干净图（雪人锅盖架）出图，它照样写出与模板一字不差的 140mm*180mm*300mm，
+        //   说明模型根本没在读白底图的尺寸标注。那意味着**所有商品底栏都是同一组数字**，
+        //   比糊掉更危险（糊了看得出来，抄错了看着挺正常），属虚假宣传风险。
+        //   现在尺寸由 buildSkuBannerText 在 Java 侧从 SKU 数据算好 → ShowerCompositor.stampSkuSpecBanner
+        //   出图后精确绘制（那边已有圆角胶囊/自适应字号/CJK字体等现成件）。
         final String prompt = bannerText == null || bannerText.isBlank() ? REPLACE_SUBJECT_PROMPT
                 : REPLACE_SUBJECT_PROMPT + "\n"
-                + "【底部信息栏·照第二张的版式画】画面底部居中画一条**白色圆角胶囊状信息条**（半透明白底、四角圆润），"
-                + "位置、宽度、高度、圆角弧度、字号比例都照第二张参考图底部那条来，内容分三格、用细竖线分隔：\n"
-                + "· 第一格与第二格照抄这行文字，逐字不改：**" + bannerText + "**\n"
-                + "· 第三格写「产品尺寸：」后跟长*宽*高，**数值必须从第一张白底图上已经印着的工程标注里读出来**"
-                + "（那张图上有带箭头的标注线和 cm 数字，取其中的总长、总宽、总高三个整体尺寸，不要取局部小尺寸），"
-                + "把 cm 换算成 mm（如 30cm→300mm），写成 `140mm*180mm*300mm` 这种格式。\n"
-                + "· 信息栏里的**每个汉字与数字都必须清晰、笔画完整、可读**，不得出现残缺、变形、似字非字的字形；"
-                + "数字不得写错位（mm 不要写成 nm/rnm）。文字水平排列、基线对齐、不倾斜、不重叠。\n"
-                + "· 除这条信息栏和第二张左上角那个品牌标识外，画面里**不要再添加任何其它文字、水印或标签**。";
+                + "【不要画任何文字】画面里**不要画**第二张底部那条信息栏，也不要画任何文字、数字、水印、"
+                + "标签或价格牌（左上角品牌标识可以保留）。底部信息栏由后续程序精确绘制，"
+                + "你画了反而会与它重叠。画面底部约 15% 高度请保持干净（只有台面与背景），给它留出位置。";
+
+        // 信息栏各格：buildSkuBannerText 给的是「件数 | 层数/产品名」两格，尺寸那格在这里补。
+        // 尺寸识别**整组只做一次**（读的是该组那张白底图，同组每张出图共用），别每张都调——
+        // 一组 20 张就是 20 次视觉调用，纯浪费。识别不到就只画两格。
+        java.util.List<String> cells0 = null;
+        if (bannerText != null && !bannerText.isBlank()) {
+            cells0 = new ArrayList<>(java.util.Arrays.stream(bannerText.split("\\s*\\|\\s*"))
+                    .map(String::trim).filter(s -> !s.isEmpty()).toList());
+            String dims = dimsFromWhiteImage(localWhites.get(0));   // 已本地化的白底图
+            if (dims != null) cells0.add(dims);
+            else log.info("[SKU信息栏] 未取到尺寸，本组只画两格: {}", bannerText);
+        }
+        final java.util.List<String> bannerCells = cells0;
 
         // 预分配 count 个 null 槛，逐张完成即写（前端逐张可见），末尾 compact 掉未出的
         sink.initSlots(count);
@@ -720,6 +758,9 @@ public class FlowController {
                                 String out = new File(tmpOut, "rep-" + idx + ".jpg").getAbsolutePath();
                                 List<String> refs = List.of(white, refLocal);   // [白底产品, 参考图]
                                 if (genWithRetry(prompt, refs, white, out, aspect, 2)) {
+                                    // 08.12：信息栏代码合成——必须在 uploadIfCos 之前贴（就地覆写本地文件，
+                                    // 传上去的才是带栏的成品）。贴失败只 warn 不影响出图。
+                                    if (bannerCells != null) compositor.stampSkuSpecBanner(new File(out), bannerCells);
                                     keys[idx] = uploadIfCos(out);
                                     sink.writeSlot(idx, keys[idx]);
                                     task.incrementSuccess();
@@ -780,6 +821,7 @@ public class FlowController {
                 } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
                 catch (Exception e) { log.warn("[{}] 参考图#{} 补生异常: {}", logTag, ri + 1, e.getMessage()); }
                 if (ok) {
+                    if (bannerCells != null) compositor.stampSkuSpecBanner(new File(out), bannerCells);
                     sink.appendSlot(uploadIfCos(out));
                     refOk[ri].incrementAndGet();
                     okCount++;
@@ -2581,6 +2623,73 @@ public class FlowController {
      * @param sizeKey 该分组的尺寸键（前端按文件名/白底图推的，可能是"未知"）
      * @return 形如 {@code 单个装 | 双层} 的前两格；尺寸那格由 prompt 补，这里不拼
      */
+    /**
+     * 08.12：读白底图上印着的工程标注，取整体长×宽×高（单位 mm）。
+     *
+     * <p><b>为什么走这条路</b>：快麦缓存里确实有 x/y/z 三个字段（就是长宽高），但实测
+     * 12351 个 SKU <b>全部是 0</b>（重量却填了 99.6%）——运营不维护这几项，且明确表示"不想用快麦、
+     * 只想做图"。故当前唯一可行的数据源是白底图上印的标注（部分白底图带，如"30cm 总高 / 18cm / 13.5cm"）。
+     * 快麦那条通路保留在 {@link #dimsFromErp} 里，等哪天 x/y/z 填了，改一个开关就能切回去，优先用它。
+     *
+     * <p><b>与之前失败做法的区别</b>：08.12 先试过"让生图模型顺手把尺寸写在图上"，结果它
+     * <b>照抄参考图模板的数字</b>（零标注的干净白底图也照样输出 140mm*180mm*300mm）。
+     * 现在改成<b>单独一次视觉问答只返回数字</b>、再由 Java 精确绘制，模型没有抄的机会。
+     *
+     * @return 形如 {@code 产品尺寸：140mm*180mm*300mm}；识别不到返回 null（宁可不画那格，也不画错的）
+     */
+    private String dimsFromWhiteImage(String whiteLocalPath) {
+        if (whiteLocalPath == null || whiteLocalPath.isBlank()) return null;
+        File f = new File(whiteLocalPath);
+        if (!f.isFile()) return null;
+        String q = """
+                这张图是产品白底图，图上可能印着带箭头的工程标注线和 cm 数字。
+                请只读图上**已经印着的数字**，找出这件产品的整体外形尺寸：长、宽、高三个值。
+                规则：
+                1. 只取整体尺寸（最外轮廓的总长/总宽/总高），不要取局部小尺寸（某个卡位宽、某段杆长）。
+                2. 高 = 竖直方向那个最大值（常标在图的左侧或右侧，带上下箭头）。
+                3. 长与宽 = 底座/托盘的两条边（常标在图的底部）。
+                4. **只能用图上真实印着的数字，绝对不许估算、不许套用常见尺寸、不许编。**
+                5. 单位统一换成毫米（30cm = 300mm；13.5cm = 135mm）。
+                输出格式（只输出这一行，不要任何解释、不要 markdown）：
+                长*宽*高
+                例如：140*180*300
+                如果图上没有印任何尺寸标注，或读不全三个值，只输出：无
+                """;
+        try {
+            var tg = lyProps.getText();
+            String raw = imageGen.askAboutImages(q, List.of(f),
+                    tg.getModel(), tg.getBaseUrl(), tg.getApiKey()).trim();
+            log.info("[SKU信息栏] 白底图尺寸识别原始回答: {}", raw.replaceAll("\\s+", " "));
+            if (raw.contains("无") && !raw.matches(".*\\d.*")) return null;
+            // 容错解析：允许 140*180*300 / 140x180x300 / 140mm*180mm*300mm / 带中文说明
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("(\\d{2,4})\\s*(?:mm)?\\s*[*x×]\\s*(\\d{2,4})\\s*(?:mm)?\\s*[*x×]\\s*(\\d{2,4})")
+                    .matcher(raw);
+            if (!m.find()) { log.warn("[SKU信息栏] 尺寸识别结果解析不出三个数，跳过尺寸格: {}", raw); return null; }
+            int a = Integer.parseInt(m.group(1)), b = Integer.parseInt(m.group(2)), c = Integer.parseInt(m.group(3));
+            // 合理性闸：架类产品整体尺寸在 5~200cm 之间，越界说明读错了（如把 cm 当 mm、或读到局部尺寸）
+            if (a < 50 || b < 50 || c < 50 || a > 2000 || b > 2000 || c > 2000) {
+                log.warn("[SKU信息栏] 尺寸识别值不合理({}*{}*{}mm)，跳过尺寸格", a, b, c);
+                return null;
+            }
+            return "产品尺寸：" + a + "mm*" + b + "mm*" + c + "mm";
+        } catch (Exception e) {
+            log.warn("[SKU信息栏] 白底图尺寸识别失败，跳过尺寸格: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 08.12 预留：从快麦 SKU 数据取长宽高（缓存字段 x/y/z）。
+     * <p>当前<b>恒返回 null</b>——实测全库 12351 个 SKU 的 x/y/z 都是 0，运营不维护这几项。
+     * 保留此方法作为通路：等运营愿意在快麦填尺寸时，把 SkuItem 补上 x/y/z 三个字段
+     * （云端 ProductContext 侧）并在这里读出来即可，届时它应<b>优先于</b>
+     * {@link #dimsFromWhiteImage}（ERP 结构化数据比视觉识别可靠）。
+     */
+    private String dimsFromErp(com.gofu.shared.context.SkuItem item) {
+        return null;   // SkuItem 目前无长宽高字段；快麦缓存里 x/y/z 全为 0，填了再接
+    }
+
     private String buildSkuBannerText(ProductContext ctx, String sizeKey) {
         String qtyPart = "单个装";
         String specPart = "";

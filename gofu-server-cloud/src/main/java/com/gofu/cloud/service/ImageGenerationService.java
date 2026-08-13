@@ -147,6 +147,74 @@ public class ImageGenerationService {
         return buildLocalFallbackCustomPrompts(userPrompt, safeCount);
     }
 
+    /**
+     * 08.12：通用视觉问答——把 prompt 与图片原样发给千问 VL，返回它的原始回答。
+     *
+     * <p>与 {@link #analyzeCustomImagePrompts} 的区别：那个会在内部套一层
+     * {@code buildCustomPromptAnalysisPrompt}（专为"生成生图提示词"设计，会要求按段输出），
+     * 不适合"读一个具体事实"这类问法。这里不套任何包装，问什么答什么，由调用方自己解析。
+     *
+     * <p>首个用途是读白底图上印着的工程标注尺寸（长宽高）。为什么必须单独一次调用、
+     * 而不是让生图模型顺手写在图上：08.12 实测后者**会照抄参考图模板的数字**
+     * （拿一张零标注的干净白底图出图，它照样写出与模板一字不差的 140mm*180mm*300mm）。
+     * 识别与绘制分开后，识别结果由 Java 精确绘制，模型没有抄的机会。
+     *
+     * @return 模型原始回答；失败抛异常（调用方决定降级策略，不在这里静默兜底——
+     *         尺寸这种数据宁可没有也不能是错的）
+     */
+    public String askAboutImages(String prompt, List<File> imageFiles) throws IOException {
+        return askAboutImages(prompt, imageFiles, null, null, null);
+    }
+
+    /**
+     * 同上，可显式指定模型/端点/key。
+     * <p>⚠️ 08.12 踩到：`app.qwen.api-key` 取自环境变量 `DASHSCOPE_API_KEY`，**实测未设置**；
+     * 真正配了 key 的是 `ly-image.text`（`application-local.yml` 里，模型 qwen3-vl-plus，支持传图，
+     * LyTextService 一直在用它）。两个配置键不是一回事，别看到"dashscope"就以为通。
+     * 故调用方（如 FlowController 读白底图尺寸）应把 ly-image.text 那套显式传进来。
+     */
+    public String askAboutImages(String prompt, List<File> imageFiles,
+                                 String modelOverride, String baseUrlOverride, String apiKeyOverride) throws IOException {
+        String apiKey  = (apiKeyOverride  != null && !apiKeyOverride.isBlank())  ? apiKeyOverride  : appProperties.getQwen().getApiKey();
+        String model   = (modelOverride   != null && !modelOverride.isBlank())   ? modelOverride   : appProperties.getQwen().getModel();
+        String baseUrl = (baseUrlOverride != null && !baseUrlOverride.isBlank()) ? baseUrlOverride : appProperties.getQwen().getBaseUrl();
+        if (apiKey == null || apiKey.isBlank()) throw new IOException("视觉识别 apiKey 未配置（app.qwen 与 ly-image.text 都为空）");
+
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("model", model);
+        ArrayNode messages = root.putArray("messages");
+        ObjectNode userMsg = messages.addObject();
+        userMsg.put("role", "user");
+        ArrayNode content = userMsg.putArray("content");
+        content.addObject().put("type", "text").put("text", prompt);
+        int sent = 0;
+        if (imageFiles != null) {
+            for (File f : imageFiles) {
+                if (f == null || !f.exists()) continue;
+                byte[] bytes = Files.readAllBytes(f.toPath());
+                String b64 = Base64.getEncoder().encodeToString(bytes);
+                content.addObject().put("type", "image_url")
+                        .putObject("image_url").put("url", "data:" + getMimeType(f.getName()) + ";base64," + b64);
+                sent++;
+            }
+        }
+        if (sent == 0) throw new IOException("没有可用的图片文件");
+
+        Request request = new Request.Builder()
+                .url(baseUrl + "/chat/completions")
+                .header("Authorization", "Bearer " + apiKey)
+                .post(RequestBody.create(root.toString(), JSON_TYPE))
+                .build();
+        try (Response response = analysisClient.newCall(request).execute()) {
+            String body = response.body() != null ? response.body().string() : "";
+            if (!response.isSuccessful()) throw new IOException("视觉识别失败(" + response.code() + "): " + body);
+            String text = objectMapper.readTree(body)
+                    .path("choices").path(0).path("message").path("content").asText("");
+            if (text.isBlank()) throw new IOException("视觉识别返回空内容");
+            return text;
+        }
+    }
+
     /** 千问 VL（OpenAI 兼容接口）调用分析 */
     private String requestQwenCustomPromptAnalysis(String prompt, List<File> imageFiles, int count, boolean withText) throws IOException {
         String apiKey = appProperties.getQwen().getApiKey();

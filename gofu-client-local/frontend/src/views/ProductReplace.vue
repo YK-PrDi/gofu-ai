@@ -142,6 +142,23 @@ function groupSkuUnified(skuFiles, whiteFiles) {
   return [{ sizeKey: sizes[0], displayLabel: '统一构图', refs: skuFiles, realSizes: sizes }]
 }
 
+// 08.12：架类**强制不合并**，每个规格各出一张。
+//   ① docs「三、待实现」第4条早有结论：挂钩类"变体"(30/40/60cm)是同一模具纯尺寸缩放，可复用一张；
+//      架类"变体"(二层/三层、二层带珠)多是**结构性差异**，一张图套所有规格会展示出错误层数/高度。
+//   ② 08.12 实测把这条从"不建议"变成"必须禁止"：底栏现在会印真实尺寸，而尺寸识别**能区分**
+//      同款不同高（实测小熊 300mm、小熊带珠 250mm 都读对了）。构图统一会把两个规格并成一组、
+//      只用第1张白底图出图，那张印着 300mm 的图会被映射到 250mm 那个规格上 —— 规格图标错尺寸
+//      属虚假宣传，比构图不统一严重得多。
+//   ③ 开关本身保留给挂钩类用（那边确实能省一批额度），只是对架类无效。
+function shelfLikeCategory(cat) {
+  const s = String(cat || '')
+  return /架|锅盖|置物|沥水|刀架|杯架|调料/.test(s)
+}
+/** 是否真正启用构图统一：用户勾了 且 不是架类。UI 上也据此给出说明。 */
+function unifiedActive() {
+  return !!prStore.skuUnified && !shelfLikeCategory(prStore.recognizedCategory || prStore.folderName)
+}
+
 // -------------------- 单商品: 选文件夹 --------------------
 function pickFolder() {
   const inp = document.createElement('input')
@@ -409,7 +426,7 @@ async function runBatchSkuGacha(idx) {
   item.skuPct = 0; item.skuPhase = '启动中…'; item.skuMsg = ''
   try {
     // 分组规则与单商品一致（构图统一开关也复用同一个 prStore.skuUnified，它是全局偏好而非单行状态）
-    const groups = prStore.skuUnified
+    const groups = unifiedActive()
       ? groupSkuUnified(item.sku, item.white)
       : groupSkuBySize(item.sku)
     if (!groups.length) throw new Error('SKU参考图分组为空')
@@ -538,7 +555,7 @@ function batchSkuPreviewFor(sizeKey) {
 const batchSkuGroups = computed(() => {
   const item = batchCurItem.value
   if (!item?.sku?.length) return []
-  return prStore.skuUnified ? groupSkuUnified(item.sku, item.white) : groupSkuBySize(item.sku)
+  return unifiedActive() ? groupSkuUnified(item.sku, item.white) : groupSkuBySize(item.sku)
 })
 
 async function confirmBatchAndList() {
@@ -564,7 +581,7 @@ async function confirmBatchAndList() {
       // 分组按 item 自己算，不用 batchSkuGroups（那个依赖"当前选中行"，虽然此刻一致，
       // 但耦合选中态会在将来支持"批量一键确认全部行"时悄悄错行）
       skuRefs: skuRefsFrom(
-        prStore.skuUnified ? groupSkuUnified(item.sku || [], item.white || []) : groupSkuBySize(item.sku || []),
+        unifiedActive() ? groupSkuUnified(item.sku || [], item.white || []) : groupSkuBySize(item.sku || []),
         item.skuPicked),
       hadDetailRefs: item.detailGachaDone && (item.detailPicked?.length || 0) > 0,
       detailPickedKeys: item.detailPicked || [] })
@@ -838,7 +855,7 @@ function cancelPricing() {
 // -------------------- M21：SKU图换主体抽卡(按尺寸分组，独立面板) --------------------
 // 08.09：勾选"构图统一"(挂钩类同模具不同长度)时合并成单组只跑1次抽卡，否则按尺寸各自独立跑。
 // 尺寸清单从白底图(st.white)取，SKU参考图命名常不规范，别从它提尺寸(见 groupSkuUnified 注释)。
-const skuGroups = computed(() => prStore.skuUnified ? groupSkuUnified(st.sku, st.white) : groupSkuBySize(st.sku))
+const skuGroups = computed(() => unifiedActive() ? groupSkuUnified(st.sku, st.white) : groupSkuBySize(st.sku))
 
 async function startSkuGacha() {
   if (!st.sku.length) return
@@ -923,7 +940,7 @@ function skuRefsForGenerateLayout() {
 }
 
 function skuRefsFrom(groups, picked) {
-  if (prStore.skuUnified) {
+  if (unifiedActive()) {
     const g = groups?.[0]
     const ref = g && picked?.[g.sizeKey]
     if (!ref || !g.realSizes) return []
@@ -1250,6 +1267,13 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
         <el-checkbox v-model="prStore.skuUnified" :disabled="busy" style="margin-bottom: 8px">
           构图统一（同一模具不同长度，只出1张复用到全部尺寸——适用于挂钩类）
         </el-checkbox>
+        <!-- 08.12：架类勾了也不生效，明确告知原因，避免用户以为勾了却没效果是 bug -->
+        <div v-if="prStore.skuUnified && !unifiedActive()" class="unified-off">
+          ⚠ 当前品类（{{ prStore.recognizedCategory || prStore.folderName || '架类' }}）<b>不套用构图统一</b>，
+          仍按每个规格各出一张。原因：架类的“二层/三层/带珠”多是结构性差异而非纯尺寸缩放，
+          且底栏会印真实尺寸（同款不同高会被识别成 300mm / 250mm），
+          一张图套所有规格会让某个规格标错尺寸。挂钩类勾选仍然有效。
+        </div>
         <!-- 08.09：不再要单独点开始——①主图抽卡启动后自动一起跑，这里只需设定张数(要在①开始抽卡前调好) -->
         <div class="actions">
           <span class="cnt">
@@ -1499,6 +1523,9 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
 .actions.foot { margin-top: 12px; }
 .cnt { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #606266; }
 .cnt-hint { color: #909399; font-size: 12px; }
+/* 08.12：架类下"构图统一"失效的说明条 */
+.unified-off { background:#fdf6ec; border:1px solid #f5dab1; color:#b88230; border-radius:6px;
+  padding:8px 10px; font-size:12px; line-height:1.7; margin:0 0 10px; }
 .phase { color: #909399; font-size: 13px; margin: 6px 0 0; }
 /* white-space:pre-line —— 抽卡完成时可能追加多条云端提示(每条一行)，<p> 默认会把 \n 挤成一行 */
 .msg { margin: 8px 0 0; font-size: 13px; white-space: pre-line; }
