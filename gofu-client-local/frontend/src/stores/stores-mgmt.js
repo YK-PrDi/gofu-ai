@@ -31,6 +31,11 @@ export const useStoresStore = defineStore('storesMgmt', {
     },
     // 轮询自动刷新:登录/扫码耗时不定,每3s拉一次;检测到"登录态变已登录"或
     // "店铺名回填"即停;最多2分钟(40×3s)兜底。免去退出重进。
+    // 08.14：轮询上限 40 次(=2分钟) → 60 次(=3分钟)。用户反馈扫码来不及：
+    //   要开手机、找到拼多多、进扫一扫、对准、再在手机上确认，2 分钟确实紧。
+    //   注意这里只是**前端等多久放弃刷新**，脚本侧本来就给了 5 分钟
+    //   (pdd_listing.js 的 waitForFunction timeout=300000)、Java 侧 10 分钟，
+    //   所以之前超时后其实还能登录成功，只是页面不再自动刷新、看着像失败了。
     pollStoreUntilReady(profile, prevName, prevLoggedIn) {
       let n = 0
       if (this._timer) clearInterval(this._timer)
@@ -40,7 +45,7 @@ export const useStoresStore = defineStore('storesMgmt', {
         const s = this.list.find((x) => x.profile === profile)
         const nameChanged = s && s.name && s.name !== prevName && !/^未命名店铺/.test(s.name)
         const loginChanged = s && s.loggedIn && !prevLoggedIn
-        if (nameChanged || loginChanged || n >= 40) {
+        if (nameChanged || loginChanged || n >= 60) {
           clearInterval(this._timer)
           this._timer = null
           if (s && s.loggedIn) {

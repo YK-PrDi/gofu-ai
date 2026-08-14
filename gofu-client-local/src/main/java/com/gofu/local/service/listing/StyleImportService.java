@@ -223,6 +223,15 @@ public class StyleImportService {
         if (skuImgs != null && !skuImgs.isEmpty())     { srcTags.add("sku图名");  sources.add(namesOf(skuImgs)); }
         List<String> folderSegs = splitCodeSegments(productName);
         if (!folderSegs.isEmpty()) { srcTags.add("文件夹名+段"); sources.add(folderSegs); }
+        // 08.13 兜底源：**整个文件夹名原样**。上面的源都可能被切坏或压根不含编码——
+        //   ① 白底图/SKU 图名是 `Image.jpg`、`微信图片_xxx.jpg` 这类，提出来的"编码"必然查不到；
+        //   ② 文件夹名被按「品类-主件名」切过。虽然本次已让 `GF` 这类前缀不参与切分，
+        //   但真带品类前缀时（`架类-GF-xxx`）主件名仍是切过的，原样整串也该试一次。
+        //   查缓存是纯内存比对，多试几个候选零成本，命中即止。
+        if (folderName != null && !folderName.isBlank()) {
+            String whole = folderName.trim().replace('－', '-').replace('　', ' ');
+            srcTags.add("文件夹名整串"); sources.add(List.of(whole));
+        }
         log.info("[导入·反推SKU] 文件夹={} 品类={} 候选源={} (白底{}·sku{}·文件夹段{})",
                 folderName, cat, srcTags, whiteImgs == null ? 0 : whiteImgs.size(),
                 skuImgs == null ? 0 : skuImgs.size(), folderSegs.size());
@@ -251,10 +260,14 @@ public class StyleImportService {
         log.info("[导入·反推SKU] 合并{}源{}个候选 → 命中{}个(去重后唯一编码{}个)",
                 sources.size(), allNames.size(), hit, seenCodes.size());
         if (mainSkus.isEmpty()) {   // 全部候选皆未命中:报"请按 ERP 编码命名"提示(部分命中则不吵,B补齐语义)
-            log.warn("[导入·反推SKU] 全部候选均未命中快麦编码 → 出不了 SKU 方案(前端可手动选品)");
-            for (Map<String, Object> r : rows)
-                if (!Boolean.TRUE.equals(r.get("matched")) && r.get("error") != null)
-                    unmatchedHints.add(String.valueOf(r.get("error")));
+            log.warn("[导入·反推SKU] 全部候选均未命中快麦编码 → 出不了 SKU 方案(前端可手动选品)。" +
+                    "试过的候选={} 缓存共{}条", allNames, erpCacheSize());
+            // 08.13：只报"试过哪些候选"一条，别把每个候选各报一条。
+            //   原来逐候选报错，文件名是 Image.jpg 时用户看到的是「未找到编码「Image」」——
+            //   跟他文件夹的真实名字对不上，看着像系统瞎编，实际是把文件名当编码试了一次而已。
+            unmatchedHints.add("快麦 ERP 里没有匹配的商品编码。已试过这些候选：" + allNames
+                    + "（来源：" + srcTags + "）。请确认文件夹名/白底图名与快麦商品编码一致"
+                    + "（如 GF-奶白-湿纸巾架），或到单品页手动选品。");
         }
 
         // 2.4) 配件自动搭配：批量/导入链原来只反推主件、从不解析配件 → 云端出的方案无配件阶梯
@@ -410,14 +423,38 @@ public class StyleImportService {
     /** 文件夹名解析结果：品类(可空) + 主件名。 */
     private record FolderMeta(String category, String productName) {}
 
-    /** 解析「品类-主件名」(与 SemiAutoOrchestrator 一致)：第一个"-"分隔，无"-"则整名为主件名、品类空。 */
+    /**
+     * 解析「品类-主件名」(与 SemiAutoOrchestrator 一致)：第一个"-"分隔，无"-"则整名为主件名、品类空。
+     *
+     * <p><b>08.13 容错</b>：首段是 <b>ERP 编码前缀</b>（`GF` 这类品牌前缀，非品类词）时**不当品类切**，
+     * 整名留作主件名。起因：文件夹名 `GF-熊头肥皂架-奶白` 被切成 品类=`GF` + 主件名=`熊头肥皂架-奶白`，
+     * 拿后者去查快麦查不到（真实编码是带 `GF-` 的整串，实测快麦 12351 个编码里 2885 个以 `GF-` 开头，
+     * `GF-熊头肥皂架-奶白` 确实存在），于是报"未反推到任何商品编码"并在生图前中断。
+     * 用户按「品类-主件名」和「直接用 ERP 编码」两种方式命名文件夹都合理，这里两种都得认。
+     */
     private FolderMeta parseFolderName(String folderName) {
         if (folderName == null || folderName.isBlank()) return new FolderMeta(null, folderName);
         // M3：全角连字符－/全角空格归一化(中文输入法常打全角横线)
         String s = folderName.trim().replace('－', '-').replace('　', ' ');
         int dash = s.indexOf('-');
         if (dash <= 0 || dash >= s.length() - 1) return new FolderMeta(null, s.replaceAll("^-+|-+$", "").trim());
-        return new FolderMeta(s.substring(0, dash).trim(), s.substring(dash + 1).trim());
+        String head = s.substring(0, dash).trim();
+        // 首段像编码前缀(纯 ASCII 字母/数字，如 GF / ZH / ZHYPXRJ)→ 它不是品类，整名都是编码
+        if (isCodePrefix(head)) return new FolderMeta(null, s);
+        return new FolderMeta(head, s.substring(dash + 1).trim());
+    }
+
+    /**
+     * 首段是否 ERP 编码前缀而非品类词：全 ASCII 字母数字（品类词一律是中文，如 架类/花洒/挂钩）。
+     * 实测快麦编码前缀有 GF(2885)、ZHYPXRJ、ZHYPKP180、HNGT01108、ZH… 均属此形。
+     */
+    static boolean isCodePrefix(String seg) {
+        if (seg == null || seg.isBlank()) return false;
+        for (int i = 0; i < seg.length(); i++) {
+            char c = seg.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return false;
+        }
+        return true;
     }
 
     /** 取一批上传图的原文件名(供 reverseSku 提编码用)。 */
@@ -430,6 +467,11 @@ public class StyleImportService {
     /** 主件名展开成候选编码段(+拼接、/枚举笛卡尔积)。委托 SemiAutoService 单一真相源。 */
     private static List<String> splitCodeSegments(String productName) {
         return SemiAutoService.expandCodeSegments(productName);
+    }
+
+    /** ERP 缓存条数（只为报错时说清"缓存里有多少条"，取不到返回 -1，绝不因此抛异常）。 */
+    private int erpCacheSize() {
+        try { return kuaimaiService.getAllSkuItemsCached().size(); } catch (Exception e) { return -1; }
     }
     /**
      * 云端出 SKU 方案(默认3套) + AI标题，再把 sku 图按尺寸名次挂到方案 item.imgDir。
@@ -543,8 +585,13 @@ public class StyleImportService {
                 String mc = mainCodeOf(it);
                 if (!mc.isBlank()) {
                     double[] cw = costMap.getOrDefault(mc, new double[]{0, 0});
+                    // 08.13 修：主件件数必须用 mainQty，原来恒写 1 → **多件装成本 = 单件成本**，
+                    //   三个档位（单件/两件装/三件装）算出来完全一样的价（用户实测 28.69/28.69/28.69）。
+                    //   `calcComboCost` 本就按 Σ(组件cost×qty) 算，只是这里没把件数传进去。
+                    //   注意重量也跟着 qty 走（在 calcComboCost 里乘），运费才不会按单件算。
+                    int mq = mainQtyOf(it);
                     Map<String, Object> c = new LinkedHashMap<>();
-                    c.put("itemCode", mc); c.put("qty", 1); c.put("name", it.get("spec1"));
+                    c.put("itemCode", mc); c.put("qty", mq); c.put("name", it.get("spec1"));
                     c.put("cost", cw[0]); c.put("weight", cw[1]);
                     comps.add(c);
                 }
@@ -602,6 +649,12 @@ public class StyleImportService {
         Object d = it.get("skuDisplayName");
         String s = d == null ? "" : String.valueOf(d);
         return s.isBlank() ? String.valueOf(it.getOrDefault("name", "")) : s;
+    }
+
+    /** 取 item 的主件件数 mainQty（几件装），缺省/非法回退 1。 */
+    private static int mainQtyOf(Map<String, Object> it) {
+        Object q = it == null ? null : it.get("mainQty");
+        return q instanceof Number n ? Math.max(1, n.intValue()) : 1;
     }
 
     /** 取 item 的配件清单 accParts:[{code,qty}]，无则空。 */

@@ -50,8 +50,8 @@ public class FlowController {
     private final com.gofu.cloud.service.lyimage.PromptTemplateService templateService;   // 0a：主图构图库(按品类取构图)
     private final DisneyAssetService disneyAssetService;
     private final com.gofu.cloud.service.CreativeMaterialService creativeMaterialService;   // 开品创意素材库(市调品图随机碰撞)
-    private final com.gofu.cloud.service.lyimage.ShowerCompositor compositor;   // 08.12：SKU图底部信息栏代码合成
-    /** 08.12：视觉识别(读白底图尺寸)用的模型/端点/key。app.qwen 的 key 取自未设置的环境变量，
+    private final com.gofu.cloud.service.lyimage.ShowerCompositor compositor;   // 08.13：SKU图底部信息栏代码合成
+    /** 08.13：视觉识别(读白底图尺寸)用的模型/端点/key。app.qwen 的 key 取自未设置的环境变量，
      *  真正配了 key 的是 ly-image.text（LyTextService 一直用它），故读这套。 */
     private final com.gofu.cloud.config.LyImageProperties lyProps;
     private final OkHttpClient http = new OkHttpClient.Builder()
@@ -347,7 +347,8 @@ public class FlowController {
 
             List<String> whiteImages = ctx.getVisual().getWhiteImages();
             // bannerText：08.12 新增，底部信息栏文案（"单个装 | 双层 | 产品尺寸：…"），为空则不画信息栏
-            record SkuGroup(String sizeKey, List<String> refImages, String whiteBg, String bannerText) {}
+            record SkuGroup(String sizeKey, List<String> refImages, String whiteBg, String bannerText,
+                            SkuRoute route) {}
             List<SkuGroup> groups = new ArrayList<>();
             List<String> skippedSizes = new ArrayList<>();
             List<String> unmatchedSizes = new ArrayList<>();   // 08.11：匹配不上但已按序回退的分组，只提示不拒绝
@@ -368,7 +369,7 @@ public class FlowController {
                 if (tpl != null && tpl.isFile()) unifiedSkuRef = tpl.getAbsolutePath();
                 else log.warn("[产品替换·SKU图] 架类统一构图模板缺失(assets/shelf-ref/_通用SKU构图/架类SKU统一构图.png)，回退用用户参考图");
             }
-            // 08.12 后端同源保险：架类**不允许把多规格并成一组**。前端已按品类禁用「构图统一」
+            // 08.13 后端同源保险：架类**不允许把多规格并成一组**。前端已按品类禁用「构图统一」
             //   （unifiedActive()），这里再拦一道，防止别的入口/老前端/直接打接口绕过去。
             //   为什么必须拦：底栏现在印真实尺寸，而尺寸识别能区分同款不同高（实测 300mm vs 250mm）。
             //   并成一组只会用第 1 张白底图出图，那张图的尺寸会被映射到所有规格 → 某规格标错尺寸，
@@ -406,7 +407,7 @@ public class FlowController {
                     log.info("[产品替换·SKU图] 分组「{}」未传参考图 → 用架类统一构图模板", sizeKey);
                 }
                 if (refImages.isEmpty()) { skippedSizes.add(sizeKey + "(无参考图)"); continue; }
-                // 08.12：架类拆组时已指定该组用哪张白底图（见上面 __forceWhite），直接用，不再走匹配/回退
+                // 08.13：架类拆组时已指定该组用哪张白底图（见上面 __forceWhite），直接用，不再走匹配/回退
                 //   ——拆组的目的就是"每张白底图各出一张"，再去匹配反而可能几组撞到同一张。
                 String forced = g.get("__forceWhite") == null ? null : String.valueOf(g.get("__forceWhite"));
                 // 按尺寸精确匹配白底图：复用现有 matchWhiteForItem 的尺寸/编码匹配规则，避免笛卡尔积乱配
@@ -428,14 +429,26 @@ public class FlowController {
                             "按顺序回退取第{}张：{}", sizeKey, usableWhites.size(), fbIdx + 1, whiteBg);
                 }
                 if (whiteBg == null) { skippedSizes.add(sizeKey + "(context 里没有任何白底图)"); continue; }
+                // 08.13：架类按白底图**内容**决定走哪条路（立项 3.5）。判定要在这里做而不是留到工作体里，
+                //   因为 task 总数得按「贴图组×1 + AI组×count」算，否则进度条永远到不了 100%。
+                SkuRoute route = shelfCat ? decideSkuRoute(sizeKey, whiteBg) : SkuRoute.AI;
+                if (route == SkuRoute.REJECT) {
+                    skippedSizes.add(sizeKey + "(白底图目录里放的不是白底图，请补一张纯白/透明底的干净图)");
+                    continue;
+                }
                 // 底栏只给架类画（花洒走贴图合成那条路，版式不同，别硬套）
                 groups.add(new SkuGroup(sizeKey, refImages, whiteBg,
-                        shelfCat ? buildSkuBannerText(ctx, sizeKey) : ""));
+                        shelfCat ? buildSkuBannerText(ctx, sizeKey) : "", route));
             }
             if (groups.isEmpty())
                 return ResponseEntity.badRequest().body(Map.of("error", "所有分组均无法匹配白底图或参考图，跳过原因：" + skippedSizes));
 
-            int total = groups.size() * countPerGroup;
+            // 贴图组恒 1 张（结构 100% 保真，抽卡没意义），AI 组仍 countPerGroup 张
+            int pasteGroups = 0, total = 0;
+            for (SkuGroup g : groups) {
+                if (g.route() == SkuRoute.PASTE) { pasteGroups++; total += 1; }
+                else total += countPerGroup;
+            }
             String taskId = "replace-sku-" + System.nanoTime();
             GenerationTask task = new GenerationTask(taskId, total);
             task.setStatus("running");
@@ -444,6 +457,10 @@ public class FlowController {
                 task.addResult(Map.of("message", "以下尺寸分组已跳过：" + skippedSizes));
             if (!unmatchedSizes.isEmpty())
                 task.addResult(Map.of("message", "以下分组按编码/尺寸匹配不到白底图，已按顺序回退取图（若白底图非同一模具请核对结果）：" + unmatchedSizes));
+            // 08.13：贴图路每规格只出 1 张，必须说出来——用户填了 20 张只拿到 1 张会当成 bug
+            if (pasteGroups > 0)
+                task.addResult(Map.of("message", pasteGroups + " 个规格走「代码贴图」（白底图干净，直接抠图贴场景）："
+                        + "结构 100% 保真、不消耗生图额度，故每个规格只出 1 张，填的张数对它们不生效。"));
 
             imageGen.getExecutor().submit(() -> {
                 try {
@@ -451,9 +468,13 @@ public class FlowController {
                     for (SkuGroup g : groups) {
                         groupFutures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
                             try {
-                                genReplaceInto(g.refImages(), List.of(g.whiteBg()), countPerGroup, task,
-                                        extraSlotSink(task, g.sizeKey()), "产品替换·SKU图[" + g.sizeKey() + "]",
-                                        g.bannerText());
+                                if (g.route() == SkuRoute.PASTE)
+                                    genSkuPasteInto(g.whiteBg(), task, extraSlotSink(task, g.sizeKey()),
+                                            "产品替换·SKU图[" + g.sizeKey() + "]", g.bannerText());
+                                else
+                                    genReplaceInto(g.refImages(), List.of(g.whiteBg()), countPerGroup, task,
+                                            extraSlotSink(task, g.sizeKey()), "产品替换·SKU图[" + g.sizeKey() + "]",
+                                            g.bannerText());
                             } catch (Exception e) {
                                 log.error("[产品替换·SKU图] 分组「{}」失败: {}", g.sizeKey(), e.getMessage(), e);
                                 task.addResult(Map.of("message", "SKU图分组「" + g.sizeKey() + "」失败：" + e.getMessage()));
@@ -644,6 +665,94 @@ public class FlowController {
         genReplaceInto(refImages, whiteBgs, count, task, sink, logTag, "");
     }
 
+    /** 架类 SKU 图的三条出路（08.13 立项 3.5）。 */
+    enum SkuRoute {
+        /** 白底图干净 → 代码贴图，结构 100% 保真、零额度。 */
+        PASTE,
+        /** 白底图带工程标注（引线/cm 数字叠在产品上，抠不掉只能重绘）→ 仍走 AI 换主体抽卡。 */
+        AI,
+        /** 压根不是白底图（如场景实拍、灰底影棚）→ 不生图，让用户去补图。 */
+        REJECT
+    }
+
+    /**
+     * 08.13：按白底图**内容**决定该分组走贴图路还是 AI 路（立项 3.5）。
+     *
+     * <p>为什么要判"是不是白底图"：`白底图` 目录里放的不一定是白底图。08.13 盘查测试文件夹发现
+     * 混着场景实拍（点蜡烛的温茶炉、木质笔筒堆叠）和灰色影棚背景图。代码去抠一张场景图会得到
+     * 一整团背景（实测灰底那张前景占比 91.8%，bbox 退化成全图）。目录名不代表内容，只能看像素。
+     * 按用户 08.04 定的规则：白底图有问题就拦下来让用户补，不做降级出图。
+     *
+     * <p>为什么带标注的还走 AI 路：标注**叠在产品上**（`15.5cm` 横穿熊头、`9cm` 压在熊身），
+     * 裁不掉也抠不掉，贴出来就是把引线和数字一起贴进场景。这类图只能让模型重绘产品，
+     * 即立项里说的"两条路并存"。
+     *
+     * <p>判定失败（读图异常）一律退回 AI 路：宁可多花额度，也不要因为一个判据把能出的图拦死。
+     */
+    private SkuRoute decideSkuRoute(String sizeKey, String whiteBg) {
+        String local = localizeWhite(whiteBg);
+        if (local == null) {
+            log.warn("[产品替换·SKU图] 分组「{}」白底图无法本地化，退回 AI 路", sizeKey);
+            return SkuRoute.AI;
+        }
+        try {
+            java.awt.image.BufferedImage img = javax.imageio.ImageIO.read(new File(local));
+            if (img == null) {
+                log.warn("[产品替换·SKU图] 分组「{}」白底图读不出来，退回 AI 路: {}", sizeKey, abbrev(whiteBg));
+                return SkuRoute.AI;
+            }
+            if (!com.gofu.cloud.service.lyimage.ShowerCompositor.isWhiteBackground(img)) {
+                log.warn("[产品替换·SKU图] 分组「{}」不是白底图（四边环带偏暗，疑似场景实拍/灰底影棚），" +
+                        "拒绝生图: {}", sizeKey, abbrev(whiteBg));
+                return SkuRoute.REJECT;
+            }
+            if (com.gofu.cloud.service.lyimage.ShowerCompositor.hasAnnotations(img)) {
+                log.info("[产品替换·SKU图] 分组「{}」白底图带工程标注 → 走 AI 路（标注叠在产品上，抠不掉）", sizeKey);
+                return SkuRoute.AI;
+            }
+            log.info("[产品替换·SKU图] 分组「{}」白底图干净 → 走代码贴图路（结构保真、零额度）", sizeKey);
+            return SkuRoute.PASTE;
+        } catch (Exception e) {
+            log.warn("[产品替换·SKU图] 分组「{}」白底图判定异常，退回 AI 路: {}", sizeKey, e.getMessage());
+            return SkuRoute.AI;
+        }
+    }
+
+    /**
+     * 08.13：架类 SKU 图**代码贴图**工作体（立项 3.5）。抠白底产品 → 贴空台面底板 → Java 画底栏。
+     *
+     * <p>与 {@link #genReplaceInto} 的根本差别：**不调 AI**。故不占 {@code GEN_CONC} 信号量、
+     * 不烧额度、没有重试/补生逻辑，也**不需要抽卡**——结构 100% 保真，同一张白底图贴出来每次都一样，
+     * 多出几张只是同一张图的副本。所以恒出 1 张，调用方已按此算 task 总数并在消息里说明。
+     */
+    private void genSkuPasteInto(String whiteBg, GenerationTask task, ReplaceSink sink,
+                                 String logTag, String bannerText) {
+        sink.initSlots(1);
+        try {
+            if (task.isCancelled()) return;
+            String local = localizeWhite(whiteBg);
+            if (local == null) throw new RuntimeException("白底图无法本地化");
+            File plate = templateService.assetByPath(com.gofu.cloud.service.lyimage.ShowerCompositor.PLATE_ASSET);
+            if (plate == null || !plate.isFile())
+                throw new RuntimeException("贴图底板素材缺失(assets/" + com.gofu.cloud.service.lyimage.ShowerCompositor.PLATE_ASSET + ")");
+
+            // 底栏：与 AI 路走**同一个** buildBannerCells，别在这儿抄一份（抄必漂移）。
+            java.util.List<String> cells = buildBannerCells(bannerText, local);
+
+            String out = compositor.compositeSkuPaste(plate, new File(local), cells,
+                    "paste-" + System.nanoTime(), 1, logTag);
+            sink.writeSlot(0, uploadIfCos(out));
+            task.incrementSuccess();
+            log.info("[{}] 代码贴图完成", logTag);
+        } catch (Exception e) {
+            log.error("[{}] 代码贴图失败: {}", logTag, e.getMessage(), e);
+            task.addResult(Map.of("message", logTag + " 代码贴图失败：" + e.getMessage()));
+            throw new RuntimeException(logTag + " 代码贴图失败：" + e.getMessage(), e);
+        } finally {
+            task.incrementProgress();
+        }
+    }
+
     /**
      * @param bannerText 08.12：非空时在 prompt 末尾追加"底部信息栏"要求（架类 SKU 图专用）。
      *                   主图/详情图传空串，行为与改动前完全一致。
@@ -692,7 +801,7 @@ public class FlowController {
         if (count < n) log.warn("[{}] 目标张数({})少于参考图张数({}), 无法保证每张参考图都被抽到，建议提高张数或减少参考图",
                 logTag, count, n);
 
-        // 08.12：底部信息栏**改由代码合成**，prompt 里不再提它，只多一句"别自己画文字"。
+        // 08.13：底部信息栏**改由代码合成**，prompt 里不再提它，只多一句"别自己画文字"。
         //   为什么推翻上一版（让 AI 画）：实测文字没糊，但**数字是照抄参考图模板的**——用一张白底图上
         //   零标注的干净图（雪人锅盖架）出图，它照样写出与模板一字不差的 140mm*180mm*300mm，
         //   说明模型根本没在读白底图的尺寸标注。那意味着**所有商品底栏都是同一组数字**，
@@ -708,15 +817,8 @@ public class FlowController {
         // 信息栏各格：buildSkuBannerText 给的是「件数 | 层数/产品名」两格，尺寸那格在这里补。
         // 尺寸识别**整组只做一次**（读的是该组那张白底图，同组每张出图共用），别每张都调——
         // 一组 20 张就是 20 次视觉调用，纯浪费。识别不到就只画两格。
-        java.util.List<String> cells0 = null;
-        if (bannerText != null && !bannerText.isBlank()) {
-            cells0 = new ArrayList<>(java.util.Arrays.stream(bannerText.split("\\s*\\|\\s*"))
-                    .map(String::trim).filter(s -> !s.isEmpty()).toList());
-            String dims = dimsFromWhiteImage(localWhites.get(0));   // 已本地化的白底图
-            if (dims != null) cells0.add(dims);
-            else log.info("[SKU信息栏] 未取到尺寸，本组只画两格: {}", bannerText);
-        }
-        final java.util.List<String> bannerCells = cells0;
+        final java.util.List<String> bannerCells =
+                buildBannerCells(bannerText, localWhites.isEmpty() ? null : localWhites.get(0));
 
         // 预分配 count 个 null 槛，逐张完成即写（前端逐张可见），末尾 compact 掉未出的
         sink.initSlots(count);
@@ -758,7 +860,7 @@ public class FlowController {
                                 String out = new File(tmpOut, "rep-" + idx + ".jpg").getAbsolutePath();
                                 List<String> refs = List.of(white, refLocal);   // [白底产品, 参考图]
                                 if (genWithRetry(prompt, refs, white, out, aspect, 2)) {
-                                    // 08.12：信息栏代码合成——必须在 uploadIfCos 之前贴（就地覆写本地文件，
+                                    // 08.13：信息栏代码合成——必须在 uploadIfCos 之前贴（就地覆写本地文件，
                                     // 传上去的才是带栏的成品）。贴失败只 warn 不影响出图。
                                     if (bannerCells != null) compositor.stampSkuSpecBanner(new File(out), bannerCells);
                                     keys[idx] = uploadIfCos(out);
@@ -2624,7 +2726,7 @@ public class FlowController {
      * @return 形如 {@code 单个装 | 双层} 的前两格；尺寸那格由 prompt 补，这里不拼
      */
     /**
-     * 08.12：读白底图上印着的工程标注，取整体长×宽×高（单位 mm）。
+     * 08.13：读白底图上印着的工程标注，取整体长×宽×高（单位 mm）。
      *
      * <p><b>为什么走这条路</b>：快麦缓存里确实有 x/y/z 三个字段（就是长宽高），但实测
      * 12351 个 SKU <b>全部是 0</b>（重量却填了 99.6%）——运营不维护这几项，且明确表示"不想用快麦、
@@ -2680,7 +2782,7 @@ public class FlowController {
     }
 
     /**
-     * 08.12 预留：从快麦 SKU 数据取长宽高（缓存字段 x/y/z）。
+     * 08.13 预留：从快麦 SKU 数据取长宽高（缓存字段 x/y/z）。
      * <p>当前<b>恒返回 null</b>——实测全库 12351 个 SKU 的 x/y/z 都是 0，运营不维护这几项。
      * 保留此方法作为通路：等运营愿意在快麦填尺寸时，把 SkuItem 补上 x/y/z 三个字段
      * （云端 ProductContext 侧）并在这里读出来即可，届时它应<b>优先于</b>
@@ -2744,6 +2846,43 @@ public class FlowController {
             log.warn("[产品替换·SKU图] 底栏文案推导失败(按单个装兜底): {}", e.getMessage());
         }
         return specPart.isBlank() ? qtyPart : (qtyPart + " | " + specPart);
+    }
+
+    /**
+     * 组底栏各格（08.13 改成**恒两格**）。
+     *
+     * <p><b>版式</b>：左格=件数（单个装/两件装…），右格=<b>尺寸，取不到就退回 SKU 名</b>。
+     *
+     * <p>为什么改：上一版把它做成"有尺寸=三格、没尺寸=两格"，右格缺失时整条栏只剩"单个装"一个词，
+     * 看着像坏了，而且**白白浪费了右半条**。用户 08.13 指出正确版式是恒两格、右格内容按可得性降级：
+     * 尺寸 → SKU 名（层数/规格名/产品名，见 {@link #buildSkuBannerText}）。
+     * 尺寸依旧**绝不编造**（读不到就不写尺寸），但栏本身始终是完整两格。
+     *
+     * @param bannerText {@link #buildSkuBannerText} 产出的 {@code 件数 | SKU名}（SKU名可能为空）
+     * @param localWhite 已本地化的白底图，用于识别尺寸；null 则跳过识别
+     * @return 两格文案；bannerText 为空则返回 null（不画栏）
+     */
+    private java.util.List<String> buildBannerCells(String bannerText, String localWhite) {
+        if (bannerText == null || bannerText.isBlank()) return null;
+        java.util.List<String> parts = new ArrayList<>(java.util.Arrays.stream(bannerText.split("\\s*\\|\\s*"))
+                .map(String::trim).filter(s -> !s.isEmpty()).toList());
+        if (parts.isEmpty()) return null;
+        String qtyPart = parts.get(0);
+        String skuNamePart = parts.size() > 1 ? parts.get(1) : "";
+
+        String dims = localWhite == null ? null : dimsFromWhiteImage(localWhite);
+        String right;
+        if (dims != null) {
+            right = dims;
+        } else if (!skuNamePart.isBlank()) {
+            right = skuNamePart;
+            log.info("[SKU信息栏] 未取到尺寸，右格退回 SKU 名：{}", right);
+        } else {
+            // 连 SKU 名都没有（方案里取不到层数/规格/产品名）→ 只能单格，但这是兜底不是常态
+            log.warn("[SKU信息栏] 既无尺寸也无 SKU 名，底栏只画一格: {}", qtyPart);
+            return java.util.List.of(qtyPart);
+        }
+        return java.util.List.of(qtyPart, right);
     }
 
     private String matchWhiteForItem(List<String> whiteImages, String itemCode, String spec1) {

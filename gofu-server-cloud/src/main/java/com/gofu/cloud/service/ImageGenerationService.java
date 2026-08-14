@@ -148,14 +148,14 @@ public class ImageGenerationService {
     }
 
     /**
-     * 08.12：通用视觉问答——把 prompt 与图片原样发给千问 VL，返回它的原始回答。
+     * 08.13：通用视觉问答——把 prompt 与图片原样发给千问 VL，返回它的原始回答。
      *
      * <p>与 {@link #analyzeCustomImagePrompts} 的区别：那个会在内部套一层
      * {@code buildCustomPromptAnalysisPrompt}（专为"生成生图提示词"设计，会要求按段输出），
      * 不适合"读一个具体事实"这类问法。这里不套任何包装，问什么答什么，由调用方自己解析。
      *
      * <p>首个用途是读白底图上印着的工程标注尺寸（长宽高）。为什么必须单独一次调用、
-     * 而不是让生图模型顺手写在图上：08.12 实测后者**会照抄参考图模板的数字**
+     * 而不是让生图模型顺手写在图上：08.13 实测后者**会照抄参考图模板的数字**
      * （拿一张零标注的干净白底图出图，它照样写出与模板一字不差的 140mm*180mm*300mm）。
      * 识别与绘制分开后，识别结果由 Java 精确绘制，模型没有抄的机会。
      *
@@ -168,7 +168,7 @@ public class ImageGenerationService {
 
     /**
      * 同上，可显式指定模型/端点/key。
-     * <p>⚠️ 08.12 踩到：`app.qwen.api-key` 取自环境变量 `DASHSCOPE_API_KEY`，**实测未设置**；
+     * <p>⚠️ 08.13 踩到：`app.qwen.api-key` 取自环境变量 `DASHSCOPE_API_KEY`，**实测未设置**；
      * 真正配了 key 的是 `ly-image.text`（`application-local.yml` 里，模型 qwen3-vl-plus，支持传图，
      * LyTextService 一直在用它）。两个配置键不是一回事，别看到"dashscope"就以为通。
      * 故调用方（如 FlowController 读白底图尺寸）应把 ly-image.text 那套显式传进来。

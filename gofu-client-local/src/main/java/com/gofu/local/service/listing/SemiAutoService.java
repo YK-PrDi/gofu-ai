@@ -245,11 +245,25 @@ public class SemiAutoService {
             Map<String, Object> cached = null;
             if (!code.isBlank()) {
                 try { cached = kuaimaiService.getCachedItemByOuterId(code); } catch (Exception ignore) {}
+                // 08.13 前缀兜底：精确查不到时，按「编码 + 分隔符」找**该主件的规格变体**。
+                //   起因：文件夹/图名常只写到主件（`GF-树菜板架`），而 ERP 里是带规格后缀的
+                //   （`GF-树菜板架-一层-绿色`、`-两层-绿色`…），精确匹配注定 0 命中。
+                //   要求后面紧跟分隔符，避免 `GF-106` 误吃 `GF-1060`；命中多个取编码最短的那个
+                //   （最接近主件本身，后缀越少越基础）。
+                if (cached == null) {
+                    try { cached = findVariantByPrefix(code); } catch (Exception ignore) {}
+                    if (cached != null) {
+                        String real = String.valueOf(cached.getOrDefault("outerId", code));
+                        log.info("[反推SKU] 「{}」精确未命中，按前缀匹配到规格变体「{}」", code, real);
+                        row.put("code", real);       // 用 ERP 里的真编码，下游算价/上新要拿它去查
+                        row.put("codeFrom", "前缀匹配(" + code + ")");
+                    }
+                }
             }
             if (cached != null) {
                 double cost = toD(cached.get("purchasePrice"));
                 row.put("matched", true);
-                row.put("name", String.valueOf(cached.getOrDefault("title", code)));
+                row.put("name", String.valueOf(cached.getOrDefault("title", row.get("code"))));
                 row.put("cost", cost);
                 row.put("weight", toD(cached.get("weight")));
             } else {
@@ -259,6 +273,26 @@ public class SemiAutoService {
             out.add(row);
         }
         return out;
+    }
+
+    /**
+     * 按「code + 分隔符」前缀在 ERP 缓存里找规格变体，命中多个取**编码最短**者（最基础的那个规格）。
+     *
+     * <p>只认后面紧跟 `-` / `+` / `*` / 空格的，不做裸前缀匹配——否则 `GF-106` 会吃掉 `GF-1060`。
+     * 找不到返回 null。
+     */
+    private Map<String, Object> findVariantByPrefix(String code) throws Exception {
+        if (code == null || code.isBlank()) return null;
+        Map<String, Object> best = null;
+        int bestLen = Integer.MAX_VALUE;
+        for (Map<String, Object> item : kuaimaiService.getAllSkuItemsCached()) {
+            String outer = item.get("outerId") == null ? "" : String.valueOf(item.get("outerId"));
+            if (outer.length() <= code.length() || !outer.startsWith(code)) continue;
+            char sep = outer.charAt(code.length());
+            if (sep != '-' && sep != '+' && sep != '*' && sep != ' ') continue;
+            if (outer.length() < bestLen) { bestLen = outer.length(); best = item; }
+        }
+        return best;
     }
 
     private static double toD(Object v) {

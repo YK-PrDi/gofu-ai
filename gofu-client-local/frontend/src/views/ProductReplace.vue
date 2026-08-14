@@ -142,7 +142,7 @@ function groupSkuUnified(skuFiles, whiteFiles) {
   return [{ sizeKey: sizes[0], displayLabel: '统一构图', refs: skuFiles, realSizes: sizes }]
 }
 
-// 08.12：架类**强制不合并**，每个规格各出一张。
+// 08.13：架类**强制不合并**，每个规格各出一张。
 //   ① docs「三、待实现」第4条早有结论：挂钩类"变体"(30/40/60cm)是同一模具纯尺寸缩放，可复用一张；
 //      架类"变体"(二层/三层、二层带珠)多是**结构性差异**，一张图套所有规格会展示出错误层数/高度。
 //   ② 08.12 实测把这条从"不建议"变成"必须禁止"：底栏现在会印真实尺寸，而尺寸识别**能区分**
@@ -1267,7 +1267,7 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
         <el-checkbox v-model="prStore.skuUnified" :disabled="busy" style="margin-bottom: 8px">
           构图统一（同一模具不同长度，只出1张复用到全部尺寸——适用于挂钩类）
         </el-checkbox>
-        <!-- 08.12：架类勾了也不生效，明确告知原因，避免用户以为勾了却没效果是 bug -->
+        <!-- 08.13：架类勾了也不生效，明确告知原因，避免用户以为勾了却没效果是 bug -->
         <div v-if="prStore.skuUnified && !unifiedActive()" class="unified-off">
           ⚠ 当前品类（{{ prStore.recognizedCategory || prStore.folderName || '架类' }}）<b>不套用构图统一</b>，
           仍按每个规格各出一张。原因：架类的“二层/三层/带珠”多是结构性差异而非纯尺寸缩放，
@@ -1523,7 +1523,7 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
 .actions.foot { margin-top: 12px; }
 .cnt { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #606266; }
 .cnt-hint { color: #909399; font-size: 12px; }
-/* 08.12：架类下"构图统一"失效的说明条 */
+/* 08.13：架类下"构图统一"失效的说明条 */
 .unified-off { background:#fdf6ec; border:1px solid #f5dab1; color:#b88230; border-radius:6px;
   padding:8px 10px; font-size:12px; line-height:1.7; margin:0 0 10px; }
 .phase { color: #909399; font-size: 13px; margin: 6px 0 0; }

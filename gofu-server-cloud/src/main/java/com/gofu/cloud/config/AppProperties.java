@@ -168,6 +168,26 @@ public class AppProperties {
         private java.util.List<String> apiKeys = new java.util.ArrayList<>();
         private String baseUrl = "https://api.linapi.net";
         private java.util.Map<String, String> keyBaseUrls = new java.util.LinkedHashMap<>();
+        /**
+         * 生图模型（08.14 提成配置，原来硬编码在 GptImageAgent 三处）。
+         * 默认 gpt-image-2 = 保持原行为；换 Nano Banana Pro 填 gemini-3-pro-image-preview。
+         * ⚠️ 换模型时 {@code endpointStyle} 也要跟着改（两者走的接口不同，见下）。
+         */
+        private String model = "gpt-image-2";
+        /**
+         * 接口风格：{@code edits} 走 /v1/images/edits（multipart，gpt-image-2 用这个）；
+         * {@code chat} 走 /v1/chat/completions（图片 base64 塞消息里，Gemini 系用这个）。
+         *
+         * <p>08.14 实测（中转站 api.linapi.net）：
+         * <ul>
+         *   <li>{@code gemini-3-pro-image-preview} 打 /v1/images/edits → <b>500</b>
+         *       "not supported model for image generation, only imagen models are supported"</li>
+         *   <li>同模型打 /v1/chat/completions → <b>200</b>，图片以
+         *       {@code ![image](data:image/jpeg;base64,...)} 形式在 message.content 里</li>
+         * </ul>
+         * 所以这不是可选项而是必配项：模型与接口风格必须成对设置。
+         */
+        private String endpointStyle = "edits";
 
         public java.util.List<String> getApiKeys() { return apiKeys; }
         public void setApiKeys(java.util.List<String> apiKeys) { this.apiKeys = apiKeys; }
@@ -175,6 +195,12 @@ public class AppProperties {
         public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
         public java.util.Map<String, String> getKeyBaseUrls() { return keyBaseUrls; }
         public void setKeyBaseUrls(java.util.Map<String, String> keyBaseUrls) { this.keyBaseUrls = keyBaseUrls; }
+        public String getModel() { return (model == null || model.isBlank()) ? "gpt-image-2" : model.trim(); }
+        public void setModel(String model) { this.model = model; }
+        public String getEndpointStyle() { return (endpointStyle == null || endpointStyle.isBlank()) ? "edits" : endpointStyle.trim(); }
+        public void setEndpointStyle(String endpointStyle) { this.endpointStyle = endpointStyle; }
+        /** true = 走 /v1/chat/completions（Gemini 系）。 */
+        public boolean isChatStyle() { return "chat".equalsIgnoreCase(getEndpointStyle()); }
     }
 
     public static class Cos {

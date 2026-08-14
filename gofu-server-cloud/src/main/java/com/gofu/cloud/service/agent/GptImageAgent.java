@@ -183,11 +183,17 @@ public class GptImageAgent implements ImageGeneratorAgent {
                 log.warn("GPT-Image 跳过 key [{}]：baseUrl={} 刚读超时，同上游换 key 无意义", maskKey(apiKey), baseUrl);
                 continue;
             }
-            log.info("GPT-Image 尝试 key [{}], baseUrl={}, fitContain={}", maskKey(apiKey), baseUrl, fitContain);
+            String model = appProperties.getGptImage().getModel();
+            boolean chatStyle = appProperties.getGptImage().isChatStyle();
+            log.info("GPT-Image 尝试 key [{}], baseUrl={}, model={}, 接口={}, fitContain={}",
+                    maskKey(apiKey), baseUrl, model, chatStyle ? "chat/completions" : "images/edits", fitContain);
             try {
-                boolean ok = !imageFiles.isEmpty()
-                        ? generateWithImages(prompt, imageFiles, outputPath, apiKey, baseUrl, size, quality, fitContain)
-                        : generateTextOnly(prompt, outputPath, apiKey, baseUrl, size);
+                boolean ok = chatStyle
+                        // Gemini 系（Nano Banana Pro）只认 chat 接口，见 AppProperties.GptImage.endpointStyle
+                        ? generateViaChat(prompt, imageFiles, outputPath, apiKey, baseUrl, model, fitContain)
+                        : (!imageFiles.isEmpty()
+                            ? generateWithImages(prompt, imageFiles, outputPath, apiKey, baseUrl, size, quality, fitContain)
+                            : generateTextOnly(prompt, outputPath, apiKey, baseUrl, size));
                 if (ok) return true;
             } catch (UpstreamQuotaExhaustedException qe) {
                 // 额度耗尽：所有 key 共用同一账户余额（08.04 实测三个 key 查出的剩余额度完全相同），
@@ -290,7 +296,7 @@ public class GptImageAgent implements ImageGeneratorAgent {
             try (OutputStream os = conn.getOutputStream()) {
                 String sizeHint = buildSizeHint(size);
                 String finalPrompt = (prompt != null ? prompt : "product photo on clean background") + sizeHint;
-                writeField(os, boundary, "model", "gpt-image-2");
+                writeField(os, boundary, "model", appProperties.getGptImage().getModel());
                 writeField(os, boundary, "prompt", finalPrompt);
                 writeField(os, boundary, "size", size);
                 // 08.07：兜底档也从 medium 提到 high（显式传 low 的开品模式不受影响，它走 quality 参数）
@@ -443,7 +449,7 @@ public class GptImageAgent implements ImageGeneratorAgent {
             conn.setReadTimeout(240_000);
 
             try (OutputStream os = conn.getOutputStream()) {
-                writeField(os, boundary, "model", "gpt-image-2");
+                writeField(os, boundary, "model", appProperties.getGptImage().getModel());
                 writeField(os, boundary, "prompt", prompt != null ? prompt : "");
                 writeField(os, boundary, "size", size);
                 writeField(os, boundary, "quality", "high");   // 08.07 局部重绘同步提档
@@ -483,11 +489,148 @@ public class GptImageAgent implements ImageGeneratorAgent {
         }
     }
 
+    /**
+     * 走 {@code /v1/chat/completions} 出图（Gemini 系 / Nano Banana Pro 专用，08.14 新增）。
+     *
+     * <p><b>为什么另开一条路</b>：08.14 实测中转站 `api.linapi.net`——
+     * `gemini-3-pro-image-preview` 打 `/v1/images/edits` 返回 <b>500</b>
+     * {@code "not supported model for image generation, only imagen models are supported"}；
+     * 同一模型打 `/v1/chat/completions` 返回 <b>200</b>，图片以
+     * {@code ![image](data:image/jpeg;base64,...)} 形式塞在 {@code message.content} 里。
+     * 所以不是"可以换个接口"，而是这批模型只有这条路。
+     *
+     * <p><b>与 edits 路的差异</b>：不传 size/quality（chat 接口不吃这两个参数），
+     * 画幅只能靠 prompt 里的文字提示（{@link #buildSizeHint}）。参考图仍走
+     * {@link #prepareInputImage} 预处理，保持与 edits 路同样的"喂足够大的图"策略。
+     */
+    private boolean generateViaChat(String prompt, List<File> imageFiles, String outputPath,
+                                    String apiKey, String baseUrl, String model, boolean fitContain) {
+        HttpURLConnection conn = null;
+        List<File> tempFiles = new ArrayList<>();
+        try {
+            // 参考图预处理口径与 edits 路一致（小图会让模型上采样重建，更慢更容易超时）
+            List<File> prepared = new ArrayList<>();
+            for (File f : imageFiles) {
+                File p = prepareInputImage(f, "1024x1024", fitContain);
+                if (p != f) tempFiles.add(p);
+                prepared.add(p);
+            }
+
+            StringBuilder content = new StringBuilder();
+            content.append("[{\"type\":\"text\",\"text\":\"")
+                   .append(jsonEscape((prompt != null ? prompt : "product photo on clean background")
+                           + buildSizeHint("1024x1024")))
+                   .append("\"}");
+            for (File f : prepared) {
+                String mime = f.getName().toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
+                String b64 = java.util.Base64.getEncoder().encodeToString(java.nio.file.Files.readAllBytes(f.toPath()));
+                content.append(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:")
+                       .append(mime).append(";base64,").append(b64).append("\"}}");
+            }
+            content.append("]");
+            String payload = "{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":"
+                    + content + "}]}";
+
+            URL url = URI.create(baseUrl + "/v1/chat/completions").toURL();
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(30_000);
+            conn.setReadTimeout(420_000);   // 与 edits 路同口径，见那边的长尾漂移说明
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload.getBytes(StandardCharsets.UTF_8));
+            }
+
+            log.info("Nano Banana 请求已发出(上传{}KB, {}图, model={}), 开始等响应…",
+                    prepared.stream().mapToLong(File::length).sum() / 1024, prepared.size(), model);
+            long reqStart = System.currentTimeMillis();
+            int status = conn.getResponseCode();
+            String respBody;
+            try (InputStream is = (status >= 200 && status < 300) ? conn.getInputStream() : conn.getErrorStream()) {
+                respBody = (is == null) ? "" : new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            log.info("Nano Banana 上游耗时 {}s (status={})", (System.currentTimeMillis() - reqStart) / 1000, status);
+
+            if (isQuotaExhausted(status, respBody)) {
+                String msg = extractUpstreamMessage(respBody);
+                log.error("Nano Banana 中转站额度耗尽({}): {}", status, msg);
+                throw new UpstreamQuotaExhaustedException(msg);
+            }
+            if (status < 200 || status >= 300) {
+                log.error("Nano Banana chat 失败 ({}): {}", status,
+                        respBody.substring(0, Math.min(400, respBody.length())));
+                return false;
+            }
+
+            String b64 = extractBase64Image(respBody);
+            if (b64 == null) {
+                // 模型有时只回文字（拒答/说明），这时要把它说了什么打出来，否则无从排查
+                log.error("Nano Banana 响应里没有图片，正文前 400 字: {}",
+                        respBody.substring(0, Math.min(400, respBody.length())));
+                return false;
+            }
+            byte[] bytes = java.util.Base64.getDecoder().decode(b64);
+            File out = new File(outputPath);
+            if (out.getParentFile() != null) out.getParentFile().mkdirs();
+            java.nio.file.Files.write(out.toPath(), bytes);
+            log.info("Nano Banana 出图成功: {} ({} KB)", outputPath, bytes.length / 1024);
+            return true;
+        } catch (UpstreamQuotaExhaustedException qe) {
+            throw qe;
+        } catch (java.net.SocketTimeoutException te) {
+            throw new java.io.UncheckedIOException(te);
+        } catch (Exception e) {
+            log.error("Nano Banana chat 调用异常: {}", e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+            for (File t : tempFiles) { try { t.delete(); } catch (Exception ignore) {} }
+        }
+    }
+
+    /**
+     * 从 chat 响应里抠出图片 base64。中转站实测返回形如
+     * {@code "content":"![image](data:image/jpeg;base64,XXXX)"}，
+     * 但也兼容裸 data URI 与 {@code b64_json} 两种写法（不同站点/版本会漂）。
+     */
+    static String extractBase64Image(String respBody) {
+        if (respBody == null || respBody.isBlank()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("data:image/[a-zA-Z+]+;base64,([A-Za-z0-9+/=\\\\]+)").matcher(respBody);
+        if (m.find()) return m.group(1).replace("\\/", "/").replace("\\", "");
+        m = java.util.regex.Pattern.compile("\"b64_json\"\\s*:\\s*\"([A-Za-z0-9+/=]+)\"").matcher(respBody);
+        if (m.find()) return m.group(1);
+        return null;
+    }
+
+    /** JSON 字符串转义（prompt 里有引号/换行会把请求体弄坏）。 */
+    private static String jsonEscape(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 32);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+                }
+            }
+        }
+        return sb.toString();
+    }
+
     private boolean generateTextOnly(String prompt, String outputPath, String apiKey, String baseUrl, String size) {
         HttpURLConnection conn = null;   // 同上：提到 try 外，保证超时也能 disconnect
         try {
             Map<String, Object> payload = Map.of(
-                    "model", "gpt-image-2",
+                    "model", appProperties.getGptImage().getModel(),
                     "prompt", prompt != null ? prompt : "product photo",
                     "size", size,
                     "quality", "high",   // 08.07 纯文生图同步提档

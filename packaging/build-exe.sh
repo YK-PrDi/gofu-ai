@@ -72,8 +72,17 @@ echo "===================== [5/6] 拷贝上新运行时 tools ==================
 TOOLS_SRC="$ROOT/gofu-client-local/tools"
 TOOLS_DST="$DIST/GOFU/app/tools"
 mkdir -p "$TOOLS_DST"
-echo "拷贝 pdd_listing.js + node + node_modules（解引用软链接，cp -rL）…"
-cp -L "$TOOLS_SRC/pdd_listing.js" "$TOOLS_DST/pdd_listing.js"
+echo "拷贝 tools 根目录下的 *.js + node + node_modules（解引用软链接，cp -rL）…"
+# 08.13 修：原来这里**逐个点名**只拷了 pdd_listing.js，于是 08.12 新增的 pdd_grab.js（市调抓图）
+#   压根没进包 → 打包态点"市调链接抓图"报「找不到抓图脚本 pdd_grab.js」。
+#   改成**拷 tools 根目录下所有 .js**：以后再加脚本不用回来改打包脚本（这类"新增运行时脚本忘了加拷贝"
+#   的坑已经踩过两次：reship/ 那次是靠整目录拷解决的）。
+#   仍逐个 cp 而不是 cp *.js：文件名可能含空格，且要 -L 解引用软链接。
+for js in "$TOOLS_SRC"/*.js; do
+  [ -f "$js" ] || continue
+  cp -L "$js" "$TOOLS_DST/$(basename "$js")"
+  echo "  拷贝 $(basename "$js")"
+done
 cp -rL "$TOOLS_SRC/node"          "$TOOLS_DST/node"
 cp -rL "$TOOLS_SRC/node_modules"  "$TOOLS_DST/node_modules"
 # 补发运行时(0722新增):ReshipService 找 app/tools/reship/reship-cli.js,依赖同目录多个模块+共用 node_modules。
@@ -89,6 +98,22 @@ for d in "$TOOLS_SRC"/browsers/chromium-* "$TOOLS_SRC"/browsers/ffmpeg-* "$TOOLS
   esac
 done
 echo "tools 大小: $(du -sh "$TOOLS_DST" | cut -f1)"
+
+# 08.13 新增硬闸：运行时脚本缺一个就**直接失败**，不许出一个点下去才报错的包。
+#   起因：pdd_grab.js 没进包，打包成功、装上、点了才报「找不到抓图脚本」——
+#   这种错误应该在打包时就拦住，而不是留给运营去踩。
+MISSING=""
+for need in pdd_listing.js pdd_grab.js; do
+  [ -f "$TOOLS_DST/$need" ] || MISSING="$MISSING $need"
+done
+[ -f "$TOOLS_DST/node/node.exe" ] || MISSING="$MISSING node/node.exe"
+[ -d "$TOOLS_DST/node_modules" ] || MISSING="$MISSING node_modules/"
+if [ -n "$MISSING" ]; then
+  echo "❌ 打包失败：app/tools/ 缺少运行时文件：$MISSING"
+  echo "   源目录 $TOOLS_SRC 里有：$(ls "$TOOLS_SRC" | tr '\n' ' ')"
+  exit 1
+fi
+echo "✓ 运行时脚本齐全：$(ls "$TOOLS_DST"/*.js | xargs -n1 basename | tr '\n' ' ')"
 
 echo "===================== [5.5/6] 拷贝底层参考文件 ====================="
 # 商品关键属性/标题等底层参考。ListingService 从 app.resources-path(=app/) 或 user.dir 读

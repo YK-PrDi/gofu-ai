@@ -70,7 +70,11 @@ public class LyTextService {
         + "- 批量件型号 specName 体现数量，如\"+10个S型挂钩\"\"+5个沥水篮\"\n"
         + "- 卖点词库(按品类真实功能选用)：稳固承重、免打孔、加厚防锈、大容量、多层收纳、防滑、易安装\n"
         + "- **【最高优先级·配件真实性】components 只能取自下方【共享配件清单】【批量件清单】里真实列出的编码；"
-        + "若清单为空或写着「无独立配件/无批量件」，则所有型号 components 一律留空(models 只出\"单品/标准款\")，"
+        + "若清单为空或写着「无独立配件/无批量件」，则所有型号 components 一律留空，"
+        + "**此时改用【件数档位】铺型号**（单件装 mainQty=1 / 两件装 mainQty=2 / 三件装 mainQty=3，"
+        + "specName 就写\"单件装\"\"两件装\"\"三件装\"，components 全留空）——"
+        + "这是无配件品类唯一合法的多型号做法。**绝对不许为了凑型号去编配件**"
+        + "(实测事故：肥皂架没有任何配件，却编出\"+2个移动挂钩\"，那是别款商品的东西)，"
         + "绝对禁止臆造配件、更禁止套用花洒配件(软管/滤芯/喷头等本品类没有的东西)**\n"
         + "- 每个 specName 控制在 6-15 字；绝不要把\"包装袋\"\"好评卡\"\"胶纸\"等包材写进任何 specName\n";
 
@@ -502,11 +506,11 @@ public class LyTextService {
 
         SkuItem item = new SkuItem();
         item.setName(mainSpec);
-        item.setSkuDisplayName(mainSpec + (modelSpec.isBlank() ? "" : "-" + modelSpec));
         item.setSpec1(mainSpec);
-        item.setSpec2(modelSpec);
         item.setMainQty(mainQty);
         item.setRole(SkuRole.MAIN);
+        // 注意：spec2 / skuDisplayName 在下面配件校验**之后**才设——校验会丢掉幻觉配件，
+        //   名字必须跟着改，否则会出现"名字宣传的配件根本不在 components 里"（见下方 08.13 注释）。
 
         StringBuilder code = new StringBuilder(mainCode);
         for (Map<String, Object> c : comps) {
@@ -533,8 +537,35 @@ public class LyTextService {
             item.getAccParts().add(new AccPart(ccode, qty));
         }
         item.setItemCode(code.toString());
+
+        // 08.13：名字必须与**实际保住的** components 一致，否则虚假宣传。
+        //   起因（用户实测）：熊头肥皂架在快麦里只有 4 个编码（奶白/灰色 × 单件/`-2`），**没有任何配件**，
+        //   LLM 却编出型号「+2个移动挂钩」（把别款 `GF-奶白-红吸盘红色移动挂钩-30CM` 串了过来）。
+        //   上面那道【幻觉配件拦截】把假编码从 components 里丢掉了，但 spec2/skuDisplayName 早在
+        //   循环**之前**就按 LLM 原文设好了 → 出来的 SKU 叫「…-+2个移动挂钩」而实际不含任何配件，
+        //   顾客付钱买不到那个挂钩。故改成：配件全被丢光时，把型号名里的「+配件」段一并去掉。
+        String finalSpec = modelSpec;
+        if (item.getAccParts().isEmpty() && !comps.isEmpty() && modelSpec.contains("+")) {
+            // 「+」开头的整段都是配件描述（prompt 规定的写法），全丢光就退回件数档/单品
+            String stripped = modelSpec.substring(0, modelSpec.indexOf('+')).trim();
+            finalSpec = stripped.isEmpty() ? (mainQty > 1 ? qtyLabel(mainQty) : "单品") : stripped;
+            log.warn("[幻觉配件拦截·改名] 主件「{}」型号「{}」的配件全部无效，型号名改为「{}」(否则名字宣传了不存在的配件)",
+                    mainCode, modelSpec, finalSpec);
+        }
+        item.setSpec2(finalSpec);
+        item.setSkuDisplayName(mainSpec + (finalSpec.isBlank() ? "" : "-" + finalSpec));
         // 价格/成本留默认 0（见方法注释）
         return item;
+    }
+
+    /** 件数档中文名（与底栏/型号名口径一致）。 */
+    private static String qtyLabel(int n) {
+        return switch (n) {
+            case 1 -> "单件装";
+            case 2 -> "两件装";
+            case 3 -> "三件装";
+            default -> n + "件装";
+        };
     }
 
     @SuppressWarnings("unchecked")

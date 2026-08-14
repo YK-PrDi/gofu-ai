@@ -254,10 +254,13 @@ public class ShowerCompositor {
         // 那张小图的文字盖掉了。改放**右下角**：架类版式右下通常是场景留白（主体居中偏左/居中，
         // 功能小图在左栏、标题在左上、底部通栏在 90% 以下），右下角是全图最空的地方。
         // 同时把卡片再缩小一档（0.24→0.20），并留出右边距与底边距，不压底部通栏也不出画。
+        // 08.13：位置改成**先算再锁**，不再恒放右下角（用户反馈"配件框/多件框遮挡产品主体"）。
+        //   原来那个右下角是 08.03 拍的经验值，只考虑了"别压左栏功能小图"，**完全没看图里产品在哪**
+        //   —— 主体偏右的图必然被压。现在扫一遍底图找产品占了哪儿，四个候选角里挑遮挡最少的。
         int cardW = (int)(W * 0.20);
         int cardH = (int)(cardW * 3.0 / 4.0);
-        int cx = W - cardW - (int)(W * 0.04);     // 贴右边，留 4% 右边距
-        int cy = (int)(H * 0.86) - cardH;         // 卡底落在 86% 线，底部通栏(≥90%)之上
+        int[] pos = pickCardSpot(base, cardW, cardH);
+        int cx = pos[0], cy = pos[1];
         int arc = (int)(Math.min(cardW, cardH) * 0.10);
         int sh  = (int)(Math.min(cardW, cardH) * 0.025);
         g.setColor(new Color(0, 0, 0, 45));
@@ -269,25 +272,32 @@ public class ShowerCompositor {
         int areaW = (int)(cardW * 0.84), areaH = (int)(cardH * 0.84);
         // 按数量选网格：够就排一行(横长产品)/一列，多则近似方阵；放不下自然缩小(格内 fit)。
         int n = Math.min(mainQty, 9);   // 上限 9，超过靠角标表达，避免糊成一团
-        // 08.06：bbox 近正方(0.9~1.1)时按**竖长**处理。满幅方图（架体撑满整幅、四周无白边可裁，
-        //   如 assets/base/ 下的合成底图 2560×2560）过不了 cropToContent，会落回"横长"选到
-        //   cols=1/rows=N 的扁条版式，实测缩放比高达 51:1。架类产品几乎都是竖高的，
-        //   平局判竖长是更安全的默认；真实快麦白底图普遍带白边，走 bbox 已经正确、不受此分支影响。
+        // 网格改成**直接挑"产品渲染得最大"的那一档**，不再靠长宽比阈值猜（08.13 改）。
+        //   为什么换掉 ar>1.1：原来 0.9~1.1 是个从未被真样本验过的平局区（08.06 靠"架类几乎都是
+        //   竖高的"推理判成竖长）。判错的代价实测过——竖高产品被判横长塞进 cols=1 的扁条格，
+        //   缩放比到 51:1，现场表现是"×3 角标内图标模糊乱码"。08.13 盘了 10 张真白底图，产品 ar
+        //   落在 0.64~3.08，平局区**零覆盖**，用户已确认不再补近方形样本。
+        //   与其挂着一个验不了的分支（或换个同样要靠推理定的公式），不如把两个旧分支想近似的目标
+        //   直接算出来：n≤9，把 cols 从 1 试到 n，取 fit 缩放比最大的那档。既没有阈值也没有平局区，
+        //   且"选出来的版式让产品最大"是可证的——横长产品自然落到上下叠、竖高产品自然落到并排，
+        //   与旧代码在两个极端上的行为一致，只是中间不再跳变。
+        // 仍必须先 cropToContent（上面已做）：满幅方图（架体撑满整幅、四周无白边可裁，如
+        //   assets/base/ 下的合成底图 2560×2560）裁不动，会按 ar≈1 参与挑选——这对它是对的，
+        //   真实快麦白底图普遍带白边，走 bbox 更准。
         double ar = (double) prod.getWidth() / Math.max(1, prod.getHeight());
-        boolean landscape = ar > 1.1;
-        int cols, rows;
-        if (n <= 3) {
-            // 1~3 个：横长产品排一列(上下叠)、竖长产品排一行——让单个产品尽量大
-            if (landscape) { cols = 1; rows = n; } else { cols = n; rows = 1; }
-        } else {
-            cols = (int)Math.ceil(Math.sqrt(n));
-            rows = (int)Math.ceil((double) n / cols);
+        int cols = 1, rows = n;
+        double bestScale = -1;
+        for (int c = 1; c <= n; c++) {
+            int r = (int) Math.ceil((double) n / c);
+            double iw = (areaW / (double) c) * 0.88, ih = (areaH / (double) r) * 0.88;
+            double s = Math.min(iw / prod.getWidth(), ih / prod.getHeight());
+            if (s > bestScale) { bestScale = s; cols = c; rows = r; }
         }
         int cellW = areaW / cols, cellH = areaH / rows;
         // 08.06：把网格选择落日志。① 现场诊断"角标里认不出是什么"只能靠这行分辨是
         //   版式选错还是缩放失真；② 验证台不必再抄一份同样的计算（抄必漂移，见 PromptLab 教训）。
-        log.info("×{} 主件卡: 产品bbox {}×{}({}) → 网格 {}列×{}行, 格内 {}×{}, 缩放比 {}:1",
-                mainQty, prod.getWidth(), prod.getHeight(), landscape ? "横长" : "竖长",
+        log.info("×{} 主件卡: 产品bbox {}×{}(ar {}) → 网格 {}列×{}行, 格内 {}×{}, 缩放比 {}:1",
+                mainQty, prod.getWidth(), prod.getHeight(), String.format("%.2f", ar),
                 cols, rows, (int)(cellW * 0.88), (int)(cellH * 0.88),
                 String.format("%.1f", (double) prod.getWidth() / Math.max(1, (int)(cellW * 0.88))));
         for (int i = 0; i < n; i++) {
@@ -339,7 +349,7 @@ public class ShowerCompositor {
     }
 
     /**
-     * 08.12 对外入口：给一张已生成好的 SKU 图贴上三格规格信息栏，**就地覆写**该文件。
+     * 08.13 对外入口：给一张已生成好的 SKU 图贴上三格规格信息栏，**就地覆写**该文件。
      * 生图链路（FlowController.genReplaceInto）出图后调它，AI 不再负责画这条栏。
      *
      * @param img   已生成的 SKU 图（就地覆写；失败则原样保留，不抛断整条编排）
@@ -370,9 +380,9 @@ public class ShowerCompositor {
     }
 
     /**
-     * 08.12：架类 SKU 图的三格白底信息栏（照用户给的统一构图模板：{@code 单个装 │ 双层 │ 产品尺寸：140mm*180mm*300mm}）。
+     * 08.13：架类 SKU 图的三格白底信息栏（照用户给的统一构图模板：{@code 单个装 │ 双层 │ 产品尺寸：140mm*180mm*300mm}）。
      *
-     * <p><b>为什么必须代码画</b>：08.12 实测让 AI 画这条栏，文字虽然没糊，但<b>数字是照抄参考图模板的</b>
+     * <p><b>为什么必须代码画</b>：08.13 实测让 AI 画这条栏，文字虽然没糊，但<b>数字是照抄参考图模板的</b>
      * ——拿一张白底图上零标注的干净图（雪人锅盖架）出图，它照样写出与模板一字不差的
      * {@code 140mm*180mm*300mm}，说明模型根本没在读白底图的尺寸标注。那意味着<b>所有商品的底栏都会
      * 写成同一组数字</b>，比糊掉更危险——糊了看得出来，抄错了看着挺正常，属虚假宣传风险。
@@ -802,6 +812,317 @@ public class ShowerCompositor {
         }
     }
 
+
+    // ===== M22 架类 SKU 图代码贴图（08.13 立项 3.5）=====
+    //
+    // 为什么不让 AI 画产品：细杆件的**连接拓扑**画不对（架体轮廓断折、卡位悬空），08.13 用三次 A/B
+    // 定因——换参考图品类(排除构图泄漏)、换零标注白底图(排除标注线被当杆件)，三次变形形态完全一致。
+    // 08.06/08.11 那批 prompt 约束治的是穿模与多画漏画，没有一条在治连接拓扑，所以对此问题本不该
+    // 期待有效。抠白底产品直接贴，结构 100% 保真，且零算力零额度。
+
+    /** 贴图底板（空台面场景，产品由 Java 贴上去）。 */
+    public static final String PLATE_ASSET = "shelf-ref/_通用SKU构图/架类SKU底板-空台面.png";
+
+    // 底板几何：以下四个值量自**底板成品**（架类SKU底板-空台面.png，1024²），不是量自原构图模板。
+    //   为什么强调：底板是拿原模板走 inpaint 擦掉产品得来的，而 gpt-image 的 edits 接口**重绘整幅**
+    //   而非只重绘蒙版区 —— 出图台面位置和画幅都变了（原模板 800² 台面线 0.766，底板 1024² 台面
+    //   0.70~0.89）。所以改底板素材后**必须重量这四个值**，照抄旧模板的数会让产品悬空或穿进台面。
+    /**
+     * 台面接触线：产品 bbox 底边落在此处。取 0.82 —— 台面在底板上是 0.70~0.89，但
+     * {@link #drawSkuSpecBanner} 那条胶囊上沿在 {@code 1-0.045-0.088≈0.867}，产品底边压过去会被栏挡住，
+     * 故收到 0.82 留出净空（仍稳稳落在台面上，不悬空也不穿到台面前沿之外）。
+     */
+    private static final double PLATE_CONTACT_Y = 0.82;
+    /** 产品顶部安全线：左上 GOFU 标占 0.026~0.086，留到 0.12 不压标。 */
+    private static final double PLATE_TOP_Y = 0.12;
+    /** 产品可占最大宽度比。台面全宽无遮挡，留两侧边距即可；横长品类（挂钩 ar 3.08）靠这条限住。 */
+    private static final double PLATE_MAX_W = 0.82;
+    /** 产品水平中心：画面正中（底板台面左右对称，无需偏移）。 */
+    private static final double PLATE_CENTER_X = 0.50;
+
+    /**
+     * 架类 SKU 图贴图合成：抠白底产品 → 贴到空台面底板 → 画接触阴影 → 画底部信息栏。
+     *
+     * <p>产品底边**精确落在台面接触线上**（不悬空、不穿进台面）——这是贴图路最容易出戏的地方，
+     * 故按 bbox 底边定位而非按图片底边。缩放同时受高度（{@link #PLATE_TOP_Y}~{@link #PLATE_CONTACT_Y}）
+     * 与宽度（{@link #PLATE_MAX_W}）两道限制，取较小比例：竖高品类（小熊 ar 0.64）受高度限制，
+     * 横长品类（挂钩 ar 3.08）受宽度限制，两条都不会溢出画面。
+     *
+     * <p>调用前应先过 {@link #isWhiteBackground} 与 {@link #hasAnnotations} 两道判定：
+     * 非白底图抠出来是一整团背景，带标注图会把引线和 cm 数字一起贴进场景。
+     *
+     * @param plate       空台面底板（assets/shelf-ref/_通用SKU构图/架类SKU底板-空台面.png）
+     * @param whiteBg     商品白底图（干净、无标注）
+     * @param bannerCells 底部信息栏各格，见 {@link #drawSkuSpecBanner}；null/空则不画栏
+     * @return 出图绝对路径
+     */
+    public String compositeSkuPaste(File plate, File whiteBg, java.util.List<String> bannerCells,
+                                    String batch, int seq, String skuName) throws Exception {
+        BufferedImage plateImg = ImageIO.read(plate);
+        if (plateImg == null) throw new RuntimeException("贴图底板读取失败: " + plate);
+        BufferedImage src = ImageIO.read(whiteBg);
+        if (src == null) throw new RuntimeException("白底图读取失败: " + whiteBg);
+        BufferedImage prod = cropToContent(defringeWhite(rackToTransparent(src)));
+        if (prod == null || prod.getWidth() < 8 || prod.getHeight() < 8)
+            throw new RuntimeException("白底图抠图后内容过小，无法贴图: " + whiteBg.getName());
+
+        int W = plateImg.getWidth(), H = plateImg.getHeight();
+        BufferedImage canvas = new BufferedImage(W, H, BufferedImage.TYPE_3BYTE_BGR);
+        Graphics2D g = canvas.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+        g.drawImage(plateImg, 0, 0, null);
+
+        int pw = prod.getWidth(), ph = prod.getHeight();
+        int maxH = (int) (H * (PLATE_CONTACT_Y - PLATE_TOP_Y));
+        int maxW = (int) (W * PLATE_MAX_W);
+        double scale = Math.min((double) maxH / ph, (double) maxW / pw);
+        int nw = Math.max(1, (int) Math.round(pw * scale)), nh = Math.max(1, (int) Math.round(ph * scale));
+        int px = (int) (W * PLATE_CENTER_X) - nw / 2;
+        int py = (int) (H * PLATE_CONTACT_Y) - nh;          // bbox 底边 = 接触线
+
+        // 接触阴影：不画产品会像浮在半空。压在产品底边**之上**一点（椭圆中心 = 底边上移 1/3 椭圆高），
+        //   这样阴影上半被产品盖住、只露出下半 —— 视觉上就是"贴着脚底摊开"。
+        //   ⚠ 别把中心放在底边上：那样整个椭圆都露在产品下方，中间还差一条缝，看着像悬空的黑影
+        //   （08.13 实测过这个错法：菜板架的红脚下方浮着一枚分离的椭圆）。
+        int shadowH = Math.max(6, (int) (nh * 0.05));
+        int prodBottom = py + nh;
+        drawContactShadow(g, px + nw / 2, prodBottom - shadowH / 3, (int) (nw * 1.05), shadowH);
+        // 逐级折半降采样：挂钩白底图 2048~4096，缩到 800 是 4~5 倍，单步 bilinear 会出噪点（08.06 已踩）
+        g.drawImage(downscaleStepwise(prod, nw, nh), px, py, nw, nh, null);
+
+        if (bannerCells != null && !bannerCells.isEmpty()) drawSkuSpecBanner(g, canvas, bannerCells);
+        g.dispose();
+        File out = writeJpg(canvas, batch, seq, skuName);
+        log.info("[SKU贴图] {} ← 产品bbox {}×{}(ar {}) 缩放{} → 贴至 ({},{}) {}×{}; 底栏{}",
+                out.getName(), pw, ph, String.format("%.2f", (double) pw / ph),
+                String.format("%.3f", scale), px, py, nw, nh,
+                bannerCells == null || bannerCells.isEmpty() ? "无" : String.join(" │ ", bannerCells));
+        return out.getAbsolutePath();
+    }
+
+    /**
+     * 去白边（贴图专用）：把紧贴透明区的那圈**近白且无彩**的残留像素也抹成透明。
+     *
+     * <p><b>为什么需要</b>：{@link #rackToTransparent} 的阈值是「三通道均 ≥225 且接近」，JPEG 白底图在
+     * 产品轮廓外侧会留一圈被压缩晕开的过渡像素（亮度 205~225），够不上抹除线但也不是产品。贴到木纹
+     * 台面上就是一道明显的白色描边（08.13 实测小熊那张：这类像素 3194 个，占保留像素的 2.2%）。
+     *
+     * <p><b>为什么不能直接把阈值从 225 放宽到 205</b>：奶白色架体本身就很亮，一刀放宽会啃掉产品。
+     * 靠两个条件区分：① <b>无彩</b>——白边是中性灰白（R-B&lt;8），奶白架体明显偏暖（实测 R-B 中位数 80）；
+     * ② <b>贴边</b>——只处理 8 邻域内已有透明像素的那一圈，产品内部的高光不受影响。
+     * 反复剥 2 圈：JPEG 晕开通常 1~2px，再多会开始吃产品边缘的抗锯齿。
+     */
+    private BufferedImage defringeWhite(BufferedImage src) {
+        if (src == null) return null;
+        int W = src.getWidth(), H = src.getHeight();
+        BufferedImage out = new BufferedImage(W, H, BufferedImage.TYPE_INT_ARGB);
+        out.getGraphics().drawImage(src, 0, 0, null);
+        for (int pass = 0; pass < 2; pass++) {
+            java.util.List<int[]> kill = new java.util.ArrayList<>();
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    int argb = out.getRGB(x, y);
+                    if (((argb >>> 24) & 0xFF) < 16) continue;            // 已透明
+                    int r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF, b = argb & 0xFF;
+                    if ((r + g + b) / 3 < 205) continue;                  // 不够亮，是产品
+                    // 只剥**无彩**的近白像素。判"无彩"用三通道极差而不是 R-B：
+                    //   红脚/红球边缘的过渡像素虽然亮，但饱和度明显（极差 20+），属产品的抗锯齿边，
+                    //   剥了会把脚尖啃出白色缺口（08.13 实测：先用"亮度≥238 就剥"啃过一次）。
+                    //   奶白架体极差约 10~25 也会被这条保住，与 rackToTransparent 的口径一致。
+                    if (Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b)) > 12) continue;
+                    boolean touchesTransparent = false;
+                    for (int dy = -1; dy <= 1 && !touchesTransparent; dy++)
+                        for (int dx = -1; dx <= 1; dx++) {
+                            int nx = x + dx, ny = y + dy;
+                            if (nx < 0 || ny < 0 || nx >= W || ny >= H) { touchesTransparent = true; break; }
+                            if (((out.getRGB(nx, ny) >>> 24) & 0xFF) < 16) { touchesTransparent = true; break; }
+                        }
+                    if (touchesTransparent) kill.add(new int[]{x, y});
+                }
+            }
+            if (kill.isEmpty()) break;
+            for (int[] p : kill) out.setRGB(p[0], p[1], 0x00FFFFFF);
+        }
+        return out;
+    }
+
+    /**
+     * 给白底展示卡挑一个**不压产品主体**的位置（08.13，替代原来恒放右下角）。
+     *
+     * <p><b>做法</b>：把图按"是不是背景"二值化（背景 = 与四角采样色接近的像素），
+     * 在四个候选角各算一次"卡片矩形内有多少非背景像素"，取最少的那个。
+     * 全部候选都挤的时候仍取最小值——总得放一个地方，但日志会把占用比打出来。
+     *
+     * <p><b>为什么不问 AI</b>：这张底图的产品是模型画的或我自己贴的，要么位置我本来就知道，
+     * 要么扫像素就能得到，比多花一次视觉调用更准也更省（模型连尺寸都会照抄模板，报坐标同样不可信）。
+     *
+     * <p>候选只取四角、不做全图滑窗：卡片是"信息附件"，贴边角才像版式的一部分；
+     * 摆到画面中间即使不压产品也会显得突兀。纵向都避开底部通栏（≥86% 不放）与顶部标题区（≤14%）。
+     *
+     * @return {x, y} 左上角坐标
+     */
+    private int[] pickCardSpot(BufferedImage base, int cardW, int cardH) {
+        int W = base.getWidth(), H = base.getHeight();
+        int mx = (int)(W * 0.04), my = (int)(H * 0.04);
+        // 四角候选：右下(原默认，优先) → 左下 → 右上 → 左上
+        int[][] cands = {
+                {W - cardW - mx, (int)(H * 0.86) - cardH},
+                {mx,             (int)(H * 0.86) - cardH},
+                {W - cardW - mx, (int)(H * 0.14)},
+                {mx,             (int)(H * 0.14)},
+        };
+        String[] names = {"右下", "左下", "右上", "左上"};
+        // 背景色：四角各采一小块的中位亮度当基准（底图四角基本都是背景）
+        int bgR = 0, bgG = 0, bgB = 0, ns = 0;
+        for (int[] p : new int[][]{{2,2},{W-3,2},{2,H-3},{W-3,H-3}}) {
+            int rgb = base.getRGB(p[0], p[1]);
+            bgR += (rgb >> 16) & 0xFF; bgG += (rgb >> 8) & 0xFF; bgB += rgb & 0xFF; ns++;
+        }
+        bgR /= ns; bgG /= ns; bgB /= ns;
+        int best = 0; double bestOcc = Double.MAX_VALUE;
+        StringBuilder dbg = new StringBuilder();
+        for (int i = 0; i < cands.length; i++) {
+            int x = Math.max(0, Math.min(W - cardW, cands[i][0]));
+            int y = Math.max(0, Math.min(H - cardH, cands[i][1]));
+            long busy = 0, total = 0;
+            // 每 3 px 采一次就够（只为比大小，不需要精确计数）
+            for (int yy = y; yy < y + cardH && yy < H; yy += 3) {
+                for (int xx = x; xx < x + cardW && xx < W; xx += 3) {
+                    int rgb = base.getRGB(xx, yy);
+                    int dr = Math.abs(((rgb >> 16) & 0xFF) - bgR);
+                    int dg = Math.abs(((rgb >> 8) & 0xFF) - bgG);
+                    int db = Math.abs((rgb & 0xFF) - bgB);
+                    if (dr + dg + db > 60) busy++;      // 与背景差得多 → 有东西（产品/文字/小图）
+                    total++;
+                }
+            }
+            double occ = total == 0 ? 1 : (double) busy / total;
+            dbg.append(String.format(" %s=%.0f%%", names[i], occ * 100));
+            if (occ < bestOcc) { bestOcc = occ; best = i; }
+        }
+        int fx = Math.max(0, Math.min(W - cardW, cands[best][0]));
+        int fy = Math.max(0, Math.min(H - cardH, cands[best][1]));
+        log.info("[主件卡选位] 各候选占用比:{} → 选「{}」({},{})", dbg, names[best], fx, fy);
+        return new int[]{fx, fy};
+    }
+
+    /** 扁椭圆软阴影：同心椭圆 alpha 递减（够用了——SKU 图是正侧视，底部接触面本就窄，不必逐轮廓）。 */
+    private void drawContactShadow(Graphics2D g, int cx, int cy, int w, int h) {
+        int steps = 14;
+        for (int i = steps; i >= 1; i--) {
+            double t = (double) i / steps;                  // 外圈→内圈
+            int ew = (int) (w * t), eh = (int) Math.max(2, h * t);
+            int alpha = (int) (60 * (1 - t) * (1 - t) + 8);  // 内浓外淡，二次衰减更像真实接触影
+            g.setColor(new Color(60, 48, 38, Math.min(90, alpha)));
+            g.fillOval(cx - ew / 2, cy - eh / 2, ew, eh);
+        }
+    }
+
+    /**
+     * 是否纯白/浅底图（四边 3px 环带最小亮度 ≥235）。
+     *
+     * <p><b>为什么必须判</b>：「白底图」目录里放的不一定是白底图。08.13 实测样本里有一张灰色影棚背景
+     * （环带亮度 214~238）混在白底图目录下，抠图会把整片背景当产品——{@link #cropToContent} 算出的
+     * bbox 退化成全图（前景占比 91.8%），贴出来是一整块灰。目录名不代表内容，只能看像素。
+     */
+    public static boolean isWhiteBackground(BufferedImage img) {
+        if (img == null) return false;
+        int W = img.getWidth(), H = img.getHeight(), band = 3, min = 255;
+        for (int y = 0; y < H; y++) {
+            boolean edgeRow = y < band || y >= H - band;
+            for (int x = 0; x < W; x++) {
+                if (!edgeRow && x >= band && x < W - band) { x = W - band - 1; continue; }
+                int rgb = img.getRGB(x, y);
+                int lum = (((rgb >> 16) & 0xFF) + ((rgb >> 8) & 0xFF) + (rgb & 0xFF)) / 3;
+                if (lum < min) min = lum;
+                if (min < 235) return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 白底图上是否印着工程标注线/尺寸数字（带标注的不能走贴图路——引线和 cm 数字会一起贴进场景）。
+     *
+     * <p><b>两级判据，缺一不可</b>（08.13 在 10 张真样本上实测完全分离）：
+     * <ol>
+     *   <li><b>深色无彩</b>：亮度 &lt;150 且三通道极差 &lt;30 —— 标注笔迹是黑/深灰细线。</li>
+     *   <li><b>细笔画悬在背景上</b>：上一级像素中，15×15 邻域内前景占比 &lt;35% 的那部分。</li>
+     * </ol>
+     * 关键在第 2 级。只用第 1 级会误判：挂钩产品上印着 {@code GO FOR IT!!} 和人脸图案，深色无彩像素
+     * 占比高达 0.53%，比不上标注图的 1.22% 但远高于干净图的 0.003%，单靠第 1 级怎么定阈值都会打架
+     * （这就是 08.13 判「会把红球误算、需再设计」的原因）。而印字**贴在产品上**、邻域全是产品，
+     * 第 2 级直接归零；标注引线悬在白背景上，第 2 级稳定在 0.51%。实测：
+     * <pre>
+     *   带标注(小熊×2)      深色无彩 1.22% / 1.25%   细笔画 0.519% / 0.511%
+     *   干净(小熊无标注/菜板×2) 深色无彩 0.002~0.003%  细笔画 0.000%
+     *   干净(挂钩×4，有印字)   深色无彩 0.24~0.53%    细笔画 0.000%
+     * </pre>
+     * 阈值取 0.15%，离两侧各有 3 倍余量。
+     *
+     * <p>先把图归一到长边 1200 再算：15×15 窗口在 4096² 上相对太小（同一条标注线在高分辨率图上更粗，
+     * 会被判成"不细"），归一化后判据与分辨率无关，且上面那组阈值正是在 1200 量级上测出来的。
+     */
+    public static boolean hasAnnotations(BufferedImage img) {
+        if (img == null) return false;
+        BufferedImage s = normalizeForProbe(img, 1200);
+        int W = s.getWidth(), H = s.getHeight();
+        boolean[] fg = new boolean[W * H];
+        boolean[] dark = new boolean[W * H];
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                int rgb = s.getRGB(x, y);
+                int r = (rgb >> 16) & 0xFF, gg = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                int lum = (r + gg + b) / 3;
+                int i = y * W + x;
+                fg[i] = lum < 235;
+                dark[i] = lum < 150 && (Math.max(r, Math.max(gg, b)) - Math.min(r, Math.min(gg, b))) < 30;
+            }
+        }
+        // 前景积分图，O(1) 查任意窗口内前景数（别写 15×15 逐点循环：4096² 图会慢到不可接受）
+        int[] ii = new int[(W + 1) * (H + 1)];
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                ii[(y + 1) * (W + 1) + x + 1] = ii[y * (W + 1) + x + 1] + ii[(y + 1) * (W + 1) + x]
+                        - ii[y * (W + 1) + x] + (fg[y * W + x] ? 1 : 0);
+        int half = 7;   // 15×15 窗口
+        long thin = 0;
+        for (int y = 0; y < H; y++) {
+            int y0 = Math.max(0, y - half), y1 = Math.min(H - 1, y + half);
+            for (int x = 0; x < W; x++) {
+                if (!dark[y * W + x]) continue;
+                int x0 = Math.max(0, x - half), x1 = Math.min(W - 1, x + half);
+                int sum = ii[(y1 + 1) * (W + 1) + x1 + 1] - ii[y0 * (W + 1) + x1 + 1]
+                        - ii[(y1 + 1) * (W + 1) + x0] + ii[y0 * (W + 1) + x0];
+                int area = (y1 - y0 + 1) * (x1 - x0 + 1);
+                if ((double) sum / area < 0.35) thin++;
+            }
+        }
+        double ratio = (double) thin / (W * (long) H);
+        boolean annotated = ratio >= 0.0015;
+        log.info("[标注判定] {}×{} 细笔画占比 {}% → {}", W, H,
+                String.format("%.3f", ratio * 100), annotated ? "带标注(走AI路)" : "干净(走贴图路)");
+        return annotated;
+    }
+
+    /** 判据前置归一：长边缩到 maxSide（已小于则原样返回），让像素级阈值与源图分辨率无关。 */
+    private static BufferedImage normalizeForProbe(BufferedImage src, int maxSide) {
+        int w = src.getWidth(), h = src.getHeight();
+        if (w <= maxSide && h <= maxSide) return src;
+        double sc = (double) maxSide / Math.max(w, h);
+        int tw = Math.max(1, (int) Math.round(w * sc)), th = Math.max(1, (int) Math.round(h * sc));
+        // 先折半降到 2 倍以内（避免单步大比例 bilinear 丢像素让细线断掉），再精确缩到目标尺寸
+        BufferedImage stepped = downscaleStepwise(src, tw, th);
+        BufferedImage out = new BufferedImage(tw, th, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D gg = out.createGraphics();
+        gg.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        gg.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        gg.drawImage(stepped, 0, 0, tw, th, null);
+        gg.dispose();
+        return out;
+    }
 
     /** 把 BufferedImage 压成 1024 JPG 存到 sku-gen/<batch>/<seq>_<name>.jpg。 */
     private File writeJpg(BufferedImage img, String batch, int seq, String skuName) throws Exception {
