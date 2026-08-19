@@ -69,6 +69,19 @@ public class ProductReplaceService {
     public record SkuRefGroup(String sizeKey, List<StyleImportService.UpImg> refs) {}
 
     /**
+     * 往识别结果的 warnings 里追加一条（08.16 · 4.6）。
+     *
+     * <p>`recognizeToContext` 回的 map 里 `warnings` 可能是不可变 List（`List.of()` 缺省值），
+     * 直接 add 会 UOE，故复制成可变表再塞回。前端读的就是 `pg.recognized.warnings`。
+     */
+    @SuppressWarnings("unchecked")
+    private static void addRecognizedWarning(Map<String, Object> rec, String msg) {
+        List<Object> old = rec.get("warnings") instanceof List<?> l ? new ArrayList<>((List<Object>) l) : new ArrayList<>();
+        old.add(msg);
+        rec.put("warnings", old);
+    }
+
+    /**
      * 异步启动主图抽卡：建 context(白底→whiteImages、反推SKU) → 上传参考图 → 调云端 replace-mains 抽卡凑 count 张。
      * 返回后前端拿 replaceId 轮询 getProgress；done 后拿 cloudTaskId 直接轮询云端 /api/flow/task/{id} 看逐张出图，
      * 从 context.visual.mainImages 读 100 张预览。
@@ -77,9 +90,13 @@ public class ProductReplaceService {
      * @param whiteImgs  产品白底图(要替换进去的主体)，入 whiteImages
      * @param refImgs    N 张构图参考图(被替换的成品图)，仅上传作 refs 透传，不进 mainImages
      * @param count      总张数(默认 100)
+     * @param replaceOnly 08.16（4.6）纯替换模式：只要替换好的图、不打算走自动化上新，
+     *                    故不要求「品类-主件名」命名。此时下面 1.5/1.6 两道闸从"中断"降级为"警告"
+     *                    （警告进 {@code pg.recognized.warnings} 由前端提示）。
+     *                    <b>false 时行为与 08.15 完全一致</b>，两道闸照旧中断。
      */
     public void startAsync(String replaceId, String folderName, List<StyleImportService.UpImg> whiteImgs,
-                           List<StyleImportService.UpImg> refImgs, int count) {
+                           List<StyleImportService.UpImg> refImgs, int count, boolean replaceOnly) {
         Progress pg = new Progress();
         pg.total = count;
         progressMap.put(replaceId, pg);
@@ -105,15 +122,58 @@ public class ProductReplaceService {
                 //   图已经在生成了，前端拦一张都省不下来。
                 @SuppressWarnings("unchecked")
                 List<Map<String, Object>> recSkus = (List<Map<String, Object>>) rec.getOrDefault("skus", List.of());
+                //   08.16（4.6）：`replaceOnly` 时这条不再中断——编码只服务于 generate-layout→算价→上新，
+                //   纯替换（只要图）压根不走那条链，为它拦下整批图属于"为没打算走的流程付前置代价"。
+                //   上新入口另有一道同款校验，真要上新时才拦（那时图已抽完，拦住也不浪费额度）。
                 if (recSkus == null || recSkus.isEmpty()) {
                     @SuppressWarnings("unchecked")
                     List<Object> recWarns = (List<Object>) rec.getOrDefault("warnings", List.of());
                     String extra = (recWarns == null || recWarns.isEmpty()) ? ""
                             : "\n识别阶段提示：" + recWarns.stream().map(String::valueOf)
                                     .collect(java.util.stream.Collectors.joining("；"));
-                    throw new IllegalStateException(
-                            "快麦未反推到任何商品编码，SKU方案必定生成失败，已在生图前中断（本次未消耗生图额度）。"
-                            + "请在快麦ERP补齐该商品的白底图/编码后重试，或到单品页手动选品上新。" + extra);
+                    if (!replaceOnly) {
+                        throw new IllegalStateException(
+                                "快麦未反推到任何商品编码，SKU方案必定生成失败，已在生图前中断（本次未消耗生图额度）。"
+                                + "请在快麦ERP补齐该商品的白底图/编码后重试，或到单品页手动选品上新。" + extra);
+                    }
+                    addRecognizedWarning(rec, "快麦未反推到任何商品编码 —— 纯替换模式下不影响出图，"
+                            + "但这批图**不能走自动化上新**（SKU方案/算价都要编码）。要上新请按「品类-主件名」命名并确保快麦有该编码。");
+                    log.info("[产品替换] replaceId={} 纯替换模式：未反推到编码，按警告继续（不中断）", replaceId);
+                }
+
+                // 1.6) 08.15 品类前置校验（与上面 1.5 同款理由：注定失败的事要在烧额度之前说）。
+                //   起因（用户实测）：文件夹叫 `GF-小熊菜板架`（无「品类-」前缀）→ context.category 为空
+                //   → 云端 `isStructuralRigidCategory("")` 首句 `c.isBlank()` 直接 false
+                //   → `shelfCat=false`，而这一个布尔在云端 FlowController 里同时控制**三件事**：
+                //     · :434 `shelfCat ? decideSkuRoute(...) : SkuRoute.AI` —— 不判「白底图干净→代码贴图」，
+                //            无条件走 AI 重绘 → **画出不存在的四层**（贴图路是抠图贴图，结构 100% 保真，
+                //            压根画不出四层）；
+                //     · :378 `shelfCat && rawGroups.size()==1 && ...` —— **按白底图拆组**不执行，
+                //            3 张白底图挤在 1 组、只取第 1 张 → 三个规格只有一个是对的；
+                //     · :441 不调 `buildSkuBannerText` → 底栏不画。
+                //   三处一起**静默**失效，用户只看到"四层哪来的"，完全无从定位（08.15 排查花了整轮）。
+                //   批量上新链早有这道闸（SemiAutoOrchestrator H2「缺『品类-』前缀 → blocked」），
+                //   产品替换链一直漏着。此处补齐。
+                //   取 rec 里的 category（recognizeToContext 已解析并写进 context 的那个值），
+                //   而不是在这里重新 parse —— 校验的必须是**真正传给云端**的值，重算一遍等于多一份会漂移的实现。
+                //   08.16（4.6）修正拦截位置：上面列的三件事**全都只发生在 SKU 图那条链**
+                //   （已通读 FlowController:183~332 确认：`replace-mains`/`replace-details` 两个端点
+                //   压根不读 category，四处 shelfCat 全在 `replace-sku` 的 :365/378/434/441）。
+                //   主图/详情图替换不需要品类，却被这道闸拦在最上游 —— 拦错了位置。
+                //   现在：`replaceOnly` 时降级为警告；品类硬闸移到 `startSkuAsync`（真正需要它的地方，
+                //   且那时用户已明确在用 SKU 图功能，报错不冤）。
+                String recCat = rec.get("category") == null ? "" : String.valueOf(rec.get("category")).trim();
+                if (recCat.isBlank()) {
+                    if (!replaceOnly) {
+                        throw new IllegalStateException(
+                                "商品文件夹名「" + folderName + "」缺『品类-』前缀，已在生图前中断（本次未消耗生图额度）。"
+                                + "品类为空会让架类专属的三件事一起静默失效：①不走代码贴图、改用 AI 重绘"
+                                + "（会画出不存在的层数）②不按白底图拆组（多个规格只出第一张）③不画底栏。"
+                                + "请按「品类-主件名」命名，如「菜板架-" + folderName + "」。");
+                    }
+                    addRecognizedWarning(rec, "文件夹名「" + folderName + "」缺『品类-』前缀 —— 主图/详情图替换不受影响，"
+                            + "但**SKU 图**会失去架类专属的三件事（代码贴图/按白底拆组/底栏），且不能走自动化上新。");
+                    log.info("[产品替换] replaceId={} 纯替换模式：品类为空，按警告继续（不中断）", replaceId);
                 }
 
                 // 2) 上传参考图 → 云端 ref（不进 context，仅当 replace-mains 的 refImages 透传）
@@ -193,6 +253,20 @@ public class ProductReplaceService {
         progressMap.put(replaceId, pg);
         pool.submit(() -> {
             try {
+                // 08.16（4.6）：品类硬闸从 startAsync 移到这里——**只有 SKU 图这条链真的依赖 category**
+                //   （云端 FlowController :365/378/434/441 四处 shelfCat 全在 replace-sku 里）。
+                //   拦在这里的好处：① 纯替换（只要主图/详情图）不再被无关的命名要求挡住；
+                //   ② 用户此刻正是在用 SKU 图功能，报"缺品类前缀"不冤、且仍在烧 SKU 图额度之前。
+                //   `null` = 读取失败（运行态故障），不拦 —— 否则一次网络抖动就会挡住本来能跑的 SKU 图。
+                String cat = fetchContextCategory(contextId);
+                if (cat != null && cat.isBlank()) {
+                    throw new IllegalStateException(
+                            "该商品的品类为空（文件夹名缺『品类-』前缀），SKU 图已在生图前中断（本次未消耗生图额度）。"
+                            + "品类为空会让架类专属的三件事一起静默失效：①不走代码贴图、改用 AI 重绘"
+                            + "（会画出不存在的层数）②不按白底图拆组（多个规格只出第一张）③不画底栏。"
+                            + "请按「品类-主件名」重命名文件夹后重新解析，如「菜板架-xxx」。");
+                }
+
                 pg.phase = "上传SKU图参考图到云端 (共" + groups.size() + "个尺寸分组)…"; pg.pct = 20;
                 List<Map<String, Object>> cloudGroups = new ArrayList<>();
                 for (SkuRefGroup g : groups) {
@@ -257,6 +331,27 @@ public class ProductReplaceService {
         visual.put("mainImages", new ArrayList<>(keys));
         postJson("/api/context", ctx);
         log.info("[产品替换] contextId={} 筛定主图 {} 张", contextId, keys.size());
+    }
+
+    /**
+     * 读 context 的 category（08.16 · 4.6，给 SKU 图那道品类闸用）。
+     *
+     * <p>读的是**云端 context 里真正会被 `isStructuralRigidCategory` 判的那个值**，
+     * 不在本地按文件夹名重新 parse —— 重算一遍等于多一份会漂移的实现（同 08.15 的取值原则）。
+     *
+     * @return 品类字符串（可能为空串=确实没品类）；**读取失败返回 {@code null}**。
+     *         两者必须分开：读失败是运行态故障（云端没起/超时），把它当"没品类"会**新造一个故障模式**
+     *         —— 原本能正常跑的 SKU 图会因为一次网络抖动被拦下。故调用方只在"确定为空"时拦。
+     */
+    private String fetchContextCategory(String contextId) {
+        try {
+            Map<String, Object> ctx = getJson("/api/context/" + contextId);
+            Object c = ctx == null ? null : ctx.get("category");
+            return c == null ? "" : String.valueOf(c).trim();
+        } catch (Exception e) {
+            log.warn("[产品替换·SKU图] 读 context 品类失败(contextId={})，跳过品类校验继续: {}", contextId, e.getMessage());
+            return null;
+        }
     }
 
     /** M21：人工筛详情图：把选中的图 key 覆写进 context.visual.detailImages(同 pickMains 语义)。 */

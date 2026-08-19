@@ -7,6 +7,10 @@ export const useProductReplaceStore = defineStore('productReplace', {
     folderName: '',
     refsCount: 0,       // 抽卡启动时快照的参考图张数(重启后也能显示正确上限)
     count: 100,
+    // 08.16(4.6)：纯替换模式——只要替换好的图、不走自动化上新，故不要求「品类-主件名」命名。
+    // 勾上后：不校验品类/快麦编码(两道闸降级为警告)、隐藏「确认并全自动上新」只留下载。
+    // 默认 false = 保持原行为(要上新就得规范命名)，老用户零感知。
+    replaceOnly: false,
     // 08.09：详情图/SKU图各自独立张数(原来跟主图共用count，SKU还是硬编码20，三条链各自独立
     // 抽卡，理应各自能调)。detailCount 默认跟count同步(常见用法是三个都设一样)，skuCount单独给
     // 一个更小默认值(SKU图通常每尺寸/构图只要几张挑1张，不必跟主图一样量级)。

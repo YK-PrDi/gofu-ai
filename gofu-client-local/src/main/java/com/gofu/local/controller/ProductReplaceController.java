@@ -40,8 +40,12 @@ public class ProductReplaceController {
         if (white.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "缺产品白底图(white)"));
         if (refs.isEmpty()) return ResponseEntity.badRequest().body(Map.of("error", "缺构图参考图(refs，至少 1 张)"));
         int count = body.get("count") instanceof Number n ? Math.max(1, n.intValue()) : 100;
+        // 08.16（4.6）：纯替换模式——只要图、不走上新，故不强制「品类-主件名」命名。
+        // 缺省 false = 保持 08.15 的两道硬闸原样，老调用方零感知。
+        boolean replaceOnly = Boolean.TRUE.equals(body.get("replaceOnly"))
+                || "true".equalsIgnoreCase(String.valueOf(body.getOrDefault("replaceOnly", "")));
         String replaceId = java.util.UUID.randomUUID().toString();
-        service.startAsync(replaceId, folderName, white, refs, count);
+        service.startAsync(replaceId, folderName, white, refs, count, replaceOnly);
         return ResponseEntity.ok(Map.of("replaceId", replaceId));
     }
 

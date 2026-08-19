@@ -37,7 +37,19 @@ const pageCtx = computed(() => ctxStore.currentFor('product-replace'))
 // 筛选区读抽卡全集快照:/pick 覆写 mainImages 后仍完整,链路失败还能重选
 const gachaImages = computed(() => prStore.gachaImages)
 // 成品预览读 context 实况(选定主图 → 详情图 → SKU 图,随 step2 流式刷入)
-const pickedMains = computed(() => (pageCtx.value?.visual?.mainImages || []).filter(Boolean))
+// 08.15：主图那格改「本地勾选态优先」。原来直接读 visual.mainImages，而抽卡全集与筛选结果
+//   **共用这一个字段**，`/pick` 只在点「确认并全自动上新」时才发 → 用户勾选前看到的是全集 100 张
+//   (看着像"没筛就出成品")，勾完仍是全集(看着像"筛了没反应")。两个现象同一个原因。
+//   改成：有勾选就渲染勾选的那几张(即时反馈，不必等 /pick)；没勾选则为空，由模板出空态提示。
+//   `/pick` 之后 mainImages 已是筛选结果，此时本地 picked 与它一致，读哪个都对。
+const pickedMains = computed(() => {
+  const all = (pageCtx.value?.visual?.mainImages || []).filter(Boolean)
+  const picked = prStore.picked || []
+  if (!picked.length) return []
+  // 只保留仍在 context 里的(抽卡重跑后旧 key 会失效)；/pick 后 all 已是筛选结果，交集即它本身
+  const inAll = picked.filter((k) => all.includes(k))
+  return inAll.length ? inAll : picked
+})
 const detailImages = computed(() => (pageCtx.value?.visual?.detailImages || []).filter(Boolean))
 const skuItems = computed(() => {
   const stc = pageCtx.value?.structure
@@ -109,6 +121,13 @@ function extractSizeKey(name) {
   if (!name) return null
   const m = name.match(/(\d{2,3})\s*(?:CM|cm|厘米)/)
   if (m) return m[1] + 'cm'
+  // 08.15 补层数档位：菜板架/锅盖架这类**按层数而非厘米数分档**的品类，编码里压根没有 cm。
+  //   实测 `GF-小熊菜板架-一层-奶白.jpg` 三张白底图全落 '未知' → groupSkuBySize 合成一组 →
+  //   后端 matchWhiteForItem('未知','未知') 两条路全不命中 → 按序回退只取第 1 张 →
+  //   三个规格只有一个是对的（08.15 用户实测）。
+  //   cm 优先于层数：两者都有时 cm 更精确（后端也是按 token 匹配文件名）。
+  const lv = name.match(/(单层|双层|多层|[一二三四五六七八九十]层|\d{1,2}\s*层)/)
+  if (lv) return lv[1].replace(/\s+/g, '')
   // 裸数字只在它**构成整个主文件名**时才认(如 "30.jpg"/"40.png")：时间戳/流水号绝不会单独成名，
   // 所以这条既保住"30.jpg"这种合法简写，又不会把 "..._1334_16.png" 里的片段当尺寸。
   const bare = name.replace(/\.[^.]+$/, '').trim().match(/^(\d{2,3})$/)
@@ -204,7 +223,9 @@ async function processSingleFiles(files) {
     prStore.msgType = 'err'; return
   }
   const warns = []
-  if (!prStore.folderName.includes('-')) warns.push(`文件夹名「${prStore.folderName}」没按「品类-主件名」命名（缺"-"），品类/SKU反推会不准。`)
+  // 08.16（4.6）：纯替换模式只要图、不走上新，命名无所谓，不该拿"反推会不准"去烦用户。
+  if (!prStore.replaceOnly && !prStore.folderName.includes('-'))
+    warns.push(`文件夹名「${prStore.folderName}」没按「品类-主件名」命名（缺"-"），品类/SKU反推会不准。`)
   if (!prStore.count) prStore.count = 100
   const perWhiteApprox = Math.floor(prStore.count / white.length)
   const extra = (detail.length ? `·详情图参考${detail.length}张(可换主体抽卡)` : '') + (sku.length ? `·SKU图参考${sku.length}张(可换主体抽卡)` : '')
@@ -612,6 +633,7 @@ async function startGacha() {
   try {
     const started = await api.post('/api/product-replace/start', {
       folderName: prStore.folderName, white: st.white, refs: st.refs, count: prStore.count,
+      replaceOnly: !!prStore.replaceOnly,   // 08.16(4.6)：纯替换=不校验品类/编码，只出图
     })
     if (started.error) throw new Error(started.error)
     if (!started.replaceId) throw new Error('未返回 replaceId')
@@ -624,7 +646,9 @@ async function startGacha() {
     // 08.12：兜底提示。真正的拦截在后端 ProductReplaceService.startAsync（识别完、调云端抽卡**之前**
     // 就抛错），因为云端抽卡是在 pg.done=true 之前启动的——前端拿到识别结果时图早在烧了，
     // 在前端拦一点额度都省不下来。这里只是万一后端拦漏时给个明确说法，不声称省了额度。
-    if (!prStore.recognizedSkus.length) {
+    // 08.16(4.6)：纯替换模式下"没编码"是预期的（用户就没打算上新），不能再当错误抛——
+    // 后端已降级为警告，前端跟着放行，否则图抽完了却在这里报错，白烧一批。
+    if (!prStore.recognizedSkus.length && !prStore.replaceOnly) {
       const w = (info.recognized?.warnings || []).filter(Boolean)
       throw new Error('快麦未反推到任何商品编码，SKU方案必定生成失败。'
         + '请在快麦ERP补齐该商品的白底图/编码后重试，或到单品页手动选品上新。'
@@ -856,6 +880,29 @@ function cancelPricing() {
 // 08.09：勾选"构图统一"(挂钩类同模具不同长度)时合并成单组只跑1次抽卡，否则按尺寸各自独立跑。
 // 尺寸清单从白底图(st.white)取，SKU参考图命名常不规范，别从它提尺寸(见 groupSkuUnified 注释)。
 const skuGroups = computed(() => unifiedActive() ? groupSkuUnified(st.sku, st.white) : groupSkuBySize(st.sku))
+
+/**
+ * 08.15：**渲染用**分组 —— 抽完卡后以**后端实际返回的 sizeKey** 为准。
+ *
+ * 起因（用户实测）：日志显示 `分组「未知-2」白底图干净 → 走代码贴图路`、"2 个规格走代码贴图"，
+ * 但前端 SKU 面板显示「尺寸『未知』（已选 0 / 1，共 0 张）」—— 图生出来了却渲染不出来。
+ *
+ * 真因：后端 `FlowController:384` 在「架类禁用构图统一」拆组时把 sizeKey **改了名**
+ * （`未知` → `未知-1/-2/-3`，注释说明是"避免多组同名把 extra 候选池互相覆盖"），
+ * 于是 `task.extra` 的键是 `未知-1/-2/-3`；而前端 `skuGroups` 仍按本地 `st.sku` 算出单个 `未知`，
+ * 模板取 `skuGachaImages['未知']` → undefined → 共 0 张。**前后端 sizeKey 口径不一致。**
+ *
+ * 修法：候选池非空时直接用它的键当分组（后端才是权威 —— 拆组、按白底图分派都在它那边做），
+ * 本地 skuGroups 只在抽卡前用于占位/发起请求。这样后端怎么拆，前端就怎么显示，不必两边同步命名规则。
+ */
+const skuRenderGroups = computed(() => {
+  const keys = Object.keys(prStore.skuGachaImages || {})
+  if (!keys.length) return skuGroups.value          // 还没抽卡 → 用本地分组占位
+  const local = skuGroups.value
+  // 构图统一时本地组带 displayLabel/realSizes（模板要用），键一致就沿用本地那份
+  if (local.length === keys.length && local.every((g) => keys.includes(g.sizeKey))) return local
+  return keys.map((sizeKey) => ({ sizeKey, refs: [] }))
+})
 
 async function startSkuGacha() {
   if (!st.sku.length) return
@@ -1147,6 +1194,17 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
             点击后会一起自动跑{{ st.detail.length ? '详情图' : '' }}{{ st.detail.length && st.sku.length ? '、' : '' }}{{ st.sku.length ? 'SKU图' : '' }}抽卡（各自面板设的张数要先调好）
           </span>
         </div>
+        <!-- 08.16(4.6)：区分"只要图"和"要一路上到底"。命名规范本是上新的前提，不该拦住只想换图的人。 -->
+        <div class="actions">
+          <el-checkbox v-model="prStore.replaceOnly" :disabled="busy">
+            仅做产品替换（不上新，无需按「品类-主件名」命名）
+          </el-checkbox>
+          <span class="cnt-hint">
+            勾上后不校验品类/快麦编码，抽完图自己下载即可；<b>不勾</b>则按原样要求命名，好让后面能自动上新。
+          </span>
+        </div>
+        <el-alert v-if="prStore.replaceOnly" type="info" :closable="false" show-icon
+          title="纯替换模式：主图/详情图替换不受影响；SKU 图仍需品类前缀（它的代码贴图/按白底拆组/底栏都依赖品类），点 SKU 图抽卡会提示。" />
         <el-progress v-if="st.running || prStore.pct > 0" :percentage="prStore.pct" :status="prStore.gachaDone ? 'success' : ''" />
         <p v-if="prStore.phase" class="phase">{{ prStore.phase }}</p>
         <p v-if="prStore.msg" :class="['msg', prStore.msgType]">{{ prStore.msg }}</p>
@@ -1173,15 +1231,20 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
           </div>
         </div>
         <div class="actions foot">
-          <el-checkbox v-model="prStore.manualPricing" :disabled="busy" style="margin-right:12px">
+          <!-- 08.16(4.6)：纯替换模式不给上新入口——没品类/没编码点下去必在 generate-layout 炸，
+               等于换个地方踩同一个坑。只留下载。 -->
+          <el-checkbox v-if="!prStore.replaceOnly" v-model="prStore.manualPricing" :disabled="busy" style="margin-right:12px">
             上新前人工核价
             <el-tooltip content="勾选后：生成方案与定价 → 停下来让你改拼单价/调利润率 → 确认后才继续生图并上新。取消勾选则一路全自动，不停。" placement="top">
               <span class="q">?</span>
             </el-tooltip>
           </el-checkbox>
-          <el-button type="success" :disabled="prStore.picked.length === 0 || busy" :loading="st.chaining" @click="confirmAndList">
+          <el-button v-if="!prStore.replaceOnly" type="success" :disabled="prStore.picked.length === 0 || busy" :loading="st.chaining" @click="confirmAndList">
             {{ st.chaining ? '处理中…' : `确认并全自动上新（${prStore.picked.length} 张）` }}
           </el-button>
+          <span v-else class="cnt-hint" style="margin-right:12px">
+            纯替换模式：不走上新，筛完直接下载 →
+          </span>
           <el-button :disabled="!prStore.picked.length" :loading="downloading"
             @click="downloadMany(prStore.picked, '产品替换-抽卡')">
             下载选中（{{ prStore.picked.length }} 张）
@@ -1259,7 +1322,7 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
       <!-- M21：SKU图换主体抽卡(可选，有SKU图参考图才显示)，按尺寸分组各自独立抽卡+筛1张 -->
       <el-card v-if="st.sku.length" class="step">
         <template #header>
-          SKU图换主体抽卡（{{ skuGroups.length }} 个尺寸分组）
+          SKU图换主体抽卡（{{ skuRenderGroups.length }} 个尺寸分组）
           <span v-if="st.skuRunning" class="gen-hint">· 生成中…</span>
         </template>
         <!-- 08.09：挂钩类同模具不同长度，勾选后只需1张构图复用到全部尺寸，不必每尺寸各自抽卡。
@@ -1288,7 +1351,9 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
         <el-progress v-if="st.skuRunning || prStore.skuPct > 0" :percentage="prStore.skuPct" :status="prStore.skuGachaDone ? 'success' : ''" />
         <p v-if="prStore.skuPhase" class="phase">{{ prStore.skuPhase }}</p>
         <p v-if="prStore.skuMsg" :class="['msg', prStore.skuMsgType]">{{ prStore.skuMsg }}</p>
-        <div v-for="g in skuGroups" :key="g.sizeKey" class="psec">
+        <!-- 08.15 改用 skuRenderGroups：后端拆组后会给 sizeKey 加序号(未知-1/-2)，按本地 skuGroups
+             渲染会取不到候选池 → "共 0 张"。见 skuRenderGroups 注释。 -->
+        <div v-for="g in skuRenderGroups" :key="g.sizeKey" class="psec">
           <div class="psec-t">{{ g.displayLabel ? `${g.displayLabel}（将复用到：${g.realSizes.join('、')}）` : `尺寸「${g.sizeKey}」` }}
             （已选 {{ prStore.skuPicked[g.sizeKey] ? 1 : 0 }} / 1，
             共 {{ (prStore.skuGachaImages[g.sizeKey] || []).length }} 张）</div>
@@ -1303,7 +1368,9 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
       </el-card>
 
       <!-- ③ 成品预览:确认后才出现。选定主图 → 详情图 → SKU 图,随生成流式刷入 -->
-      <el-card v-if="st.chaining || pickedMains.length || detailImages.length" class="step">
+      <!-- 08.15 显示条件补 gachaImages：抽完卡就让 ③ 出现，好把"还没勾选"的空态提示显示出来
+           (原来 pickedMains 恒非空所以 ③ 一直在，改成勾选态优先后不补这条 ③ 会整块消失) -->
+      <el-card v-if="st.chaining || pickedMains.length || detailImages.length || gachaImages.length" class="step">
         <template #header>③ 成品预览<span v-if="st.chaining" class="gen-hint">· 生成中…</span></template>
         <!-- 上新标题:加标签明示这是要提交到平台的标题 -->
         <div class="ptitle-row">
@@ -1320,6 +1387,12 @@ const statusType = (s) => ({ pending: '', warn: 'warning', 'running-gacha': 'war
             <el-image v-for="(m, i) in pickedMains" :key="'m' + i" :src="imgUrl(m)"
               :preview-src-list="mainsPreview" :initial-index="i" fit="contain" preview-teleported hide-on-click-modal />
           </div>
+        </div>
+        <!-- 08.15：没勾主图时明说"去上面筛"，别让这格空着(空着会被当成没生成/坏了) -->
+        <div v-else-if="gachaImages.length" class="psec">
+          <div class="psec-t">选定主图（0）</div>
+          <el-alert type="info" :closable="false" show-icon
+            title="还没勾选主图 —— 请到上方「② 筛选主图」勾选，这里会即时显示你选的那几张。" />
         </div>
         <div v-if="detailImages.length" class="psec">
           <div class="psec-t">详情图（{{ detailImages.length }}）· 点击看大图
